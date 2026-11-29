@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - [protocol] Update `connect.proto`, `extension_kind.proto`, `automix_mode.proto`, and `cuepoints.proto` and add playlist mixing/transition protobuf definitions from Spotify 1.3.4.258
+- [core] Add `ExtendedMetadataEntry` and `SpClient::get_extended_metadata_entries` for multi-entity, multi-extension metadata batches
 - [docs] Document Android NDK context initialization requirement for Rodio/CPAL audio backend
 - [core] Add `Cache::with_memory_credentials` to keep credentials in memory instead of a file, for applications that store them in their own protected store
 - [connect] Add method `add_to_queue` to `Spirc` to add tracks, episodes, albums and playlists to the queue
