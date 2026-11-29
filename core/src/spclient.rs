@@ -1,4 +1,5 @@
 use std::{
+    borrow::Borrow,
     fmt::Write,
     time::{Duration, SystemTime},
 };
@@ -18,8 +19,9 @@ use crate::{
         },
         connect::PutStateRequest,
         context::Context,
-        extended_metadata::BatchedEntityRequest,
-        extended_metadata::{BatchedExtensionResponse, EntityRequest, ExtensionQuery},
+        extended_metadata::{
+            BatchedEntityRequest, BatchedExtensionResponse, EntityRequest, ExtensionQuery,
+        },
         extension_kind::ExtensionKind,
     },
     token::Token,
@@ -50,6 +52,30 @@ component! {
 }
 
 pub type SpClientResult = Result<Bytes, Error>;
+
+/// A single entity entry unpacked from a [`BatchedExtensionResponse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtendedMetadataEntry {
+    pub kind: ExtensionKind,
+    pub entity_uri: String,
+    /// Per-entity status code from `EntityExtensionDataHeader`, if present.
+    pub status_code: Option<i32>,
+    /// Array-level provider error status from `EntityExtensionDataArrayHeader`,
+    /// when non-zero and outside HTTP 2xx success codes (Spotify populates this
+    /// field with `200` on healthy responses).
+    pub provider_error_status: Option<i32>,
+    /// Entity ETag from `EntityExtensionDataHeader`, when non-empty.
+    pub etag: Option<String>,
+    /// Cache TTL in seconds (item header, falling back to the array header),
+    /// when positive.
+    pub cache_ttl_in_seconds: Option<i64>,
+    /// `google.protobuf.Any::type_url` for the payload, when present and non-empty.
+    pub type_url: Option<String>,
+    /// Serialized protobuf payload from `google.protobuf.Any::value`, or `None`
+    /// when the server omitted `extension_data` (distinct from `Some(Bytes::new())`,
+    /// which is a valid proto3 all-default message).
+    pub data: Option<Bytes>,
+}
 
 #[allow(clippy::declare_interior_mutable_const)]
 pub const CLIENT_TOKEN: HeaderName = HeaderName::from_static("client-token");
@@ -592,6 +618,31 @@ impl SpClient {
         Ok(BatchedExtensionResponse::parse_from_bytes(&res)?)
     }
 
+    /// Fetch multiple extended-metadata extension kinds across multiple entities
+    /// in a single batched RPC.
+    ///
+    /// Accepts raw Spotify URI strings rather than [`SpotifyUri`] so callers can
+    /// query entity URI types not yet modeled by [`SpotifyUri`] without rewriting
+    /// them to `spotify:unknown:*`. Returns `Ok(Vec::new())` without hitting the
+    /// network when no non-empty entity queries are provided.
+    pub async fn get_extended_metadata_entries<'a, I, K>(
+        &self,
+        entity_requests: I,
+    ) -> Result<Vec<ExtendedMetadataEntry>, Error>
+    where
+        I: IntoIterator<Item = (&'a str, K)>,
+        K: IntoIterator,
+        K::Item: Borrow<ExtensionKind>,
+    {
+        let req = build_extended_metadata_request(entity_requests);
+        if req.entity_request.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let res = self.get_extended_metadata(req).await?;
+        Ok(parse_extended_metadata_entries(res))
+    }
+
     pub async fn get_metadata(&self, kind: ExtensionKind, id: &SpotifyUri) -> SpClientResult {
         let req = BatchedEntityRequest {
             entity_request: vec![EntityRequest {
@@ -956,5 +1007,334 @@ impl SpClient {
             &NO_METRICS_AND_SALT,
         )
         .await
+    }
+}
+
+fn build_extended_metadata_request<'a, I, K>(entity_requests: I) -> BatchedEntityRequest
+where
+    I: IntoIterator<Item = (&'a str, K)>,
+    K: IntoIterator,
+    K::Item: std::borrow::Borrow<ExtensionKind>,
+{
+    let entity_request = entity_requests
+        .into_iter()
+        .filter_map(|(entity_uri, kinds)| {
+            let query: Vec<ExtensionQuery> = kinds
+                .into_iter()
+                .map(|kind| ExtensionQuery {
+                    extension_kind: EnumOrUnknown::new(*kind.borrow()),
+                    ..Default::default()
+                })
+                .collect();
+            if query.is_empty() {
+                None
+            } else {
+                Some(EntityRequest {
+                    entity_uri: entity_uri.to_owned(),
+                    query,
+                    ..Default::default()
+                })
+            }
+        })
+        .collect();
+
+    BatchedEntityRequest {
+        entity_request,
+        ..Default::default()
+    }
+}
+
+fn parse_extended_metadata_entries(res: BatchedExtensionResponse) -> Vec<ExtendedMetadataEntry> {
+    let mut entries = Vec::new();
+
+    for array in res.extended_metadata {
+        let kind = match array.extension_kind.enum_value() {
+            Ok(kind) => kind,
+            Err(raw) => {
+                debug!("skipping unknown extended metadata extension kind {raw}");
+                continue;
+            }
+        };
+        let provider_error_status = array
+            .header
+            .as_ref()
+            .map(|h| h.provider_error_status)
+            .filter(|&status| status != 0 && !(200..300).contains(&status));
+        let array_cache_ttl = array
+            .header
+            .as_ref()
+            .map(|h| h.cache_ttl_in_seconds)
+            .filter(|&ttl| ttl > 0);
+
+        if let Some(status) = provider_error_status.filter(|_| array.extension_data.is_empty()) {
+            warn!("extended metadata provider error {status} for {kind:?}");
+        }
+
+        for mut item in array.extension_data {
+            let status_code = item.header.as_ref().map(|h| h.status_code);
+            let etag = item
+                .header
+                .as_ref()
+                .map(|h| h.etag.clone())
+                .filter(|s| !s.is_empty());
+            let cache_ttl_in_seconds = item
+                .header
+                .as_ref()
+                .map(|h| h.cache_ttl_in_seconds)
+                .filter(|&ttl| ttl > 0)
+                .or(array_cache_ttl);
+            let (type_url, data) = match item.extension_data.take() {
+                Some(any) => (
+                    Some(any.type_url).filter(|s| !s.is_empty()),
+                    Some(Bytes::from(any.value)),
+                ),
+                None => (None, None),
+            };
+            entries.push(ExtendedMetadataEntry {
+                kind,
+                entity_uri: item.entity_uri,
+                status_code,
+                provider_error_status,
+                etag,
+                cache_ttl_in_seconds,
+                type_url,
+                data,
+            });
+        }
+    }
+
+    entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{
+        entity_extension_data::{EntityExtensionData, EntityExtensionDataHeader},
+        extended_metadata::{EntityExtensionDataArray, EntityExtensionDataArrayHeader},
+    };
+    use protobuf::{MessageField, well_known_types::any::Any};
+
+    #[test]
+    fn build_extended_metadata_request_skips_empty_queries() {
+        let kinds = [ExtensionKind::BEATS, ExtensionKind::CUEPOINTS];
+        let req = build_extended_metadata_request([
+            ("spotify:track:empty", &[][..]),
+            ("spotify:track:aaa", &kinds[..]),
+        ]);
+        assert_eq!(req.entity_request.len(), 1);
+        assert_eq!(req.entity_request[0].entity_uri, "spotify:track:aaa");
+        assert_eq!(req.entity_request[0].query.len(), 2);
+
+        let empty = build_extended_metadata_request([("spotify:track:empty", &[][..])]);
+        assert!(empty.entity_request.is_empty());
+    }
+
+    #[test]
+    fn parse_extended_metadata_entries_distinguishes_absent_from_empty_proto3_and_preserves_headers()
+     {
+        let response = BatchedExtensionResponse {
+            extended_metadata: vec![
+                EntityExtensionDataArray {
+                    header: MessageField::some(EntityExtensionDataArrayHeader {
+                        provider_error_status: 0,
+                        cache_ttl_in_seconds: 3600,
+                        ..Default::default()
+                    }),
+                    extension_kind: EnumOrUnknown::new(ExtensionKind::BEATS),
+                    extension_data: vec![
+                        EntityExtensionData {
+                            header: MessageField::some(EntityExtensionDataHeader {
+                                status_code: 200,
+                                etag: "etag-1".into(),
+                                cache_ttl_in_seconds: 600,
+                                ..Default::default()
+                            }),
+                            entity_uri: "spotify:track:aaa".into(),
+                            extension_data: MessageField::some(Any {
+                                type_url: "type.googleapis.com/mix.Beats".into(),
+                                value: vec![1, 2, 3],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                        // Valid proto3 all-default payload (0-byte Any::value)
+                        EntityExtensionData {
+                            header: MessageField::some(EntityExtensionDataHeader {
+                                status_code: 200,
+                                ..Default::default()
+                            }),
+                            entity_uri: "spotify:playlist:default".into(),
+                            extension_data: MessageField::some(Any {
+                                type_url: "type.googleapis.com/mix.MixState".into(),
+                                value: Vec::new(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                        // Missing Any payload (e.g. 404)
+                        EntityExtensionData {
+                            header: MessageField::some(EntityExtensionDataHeader {
+                                status_code: 404,
+                                ..Default::default()
+                            }),
+                            entity_uri: "spotify:track:missing".into(),
+                            extension_data: MessageField::none(),
+                            ..Default::default()
+                        },
+                        // Missing item header
+                        EntityExtensionData {
+                            header: MessageField::none(),
+                            entity_uri: "spotify:track:noheader".into(),
+                            extension_data: MessageField::none(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                EntityExtensionDataArray {
+                    header: MessageField::some(EntityExtensionDataArrayHeader {
+                        provider_error_status: 503,
+                        ..Default::default()
+                    }),
+                    extension_kind: EnumOrUnknown::new(ExtensionKind::MIXABILITY),
+                    extension_data: vec![EntityExtensionData {
+                        header: MessageField::none(),
+                        entity_uri: "spotify:track:provider_err".into(),
+                        extension_data: MessageField::none(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                EntityExtensionDataArray {
+                    header: MessageField::some(EntityExtensionDataArrayHeader {
+                        provider_error_status: 500,
+                        ..Default::default()
+                    }),
+                    extension_kind: EnumOrUnknown::new(ExtensionKind::VOCAL_ACTIVITY),
+                    extension_data: Vec::new(),
+                    ..Default::default()
+                },
+                EntityExtensionDataArray {
+                    extension_kind: EnumOrUnknown::from_i32(99_999),
+                    extension_data: vec![EntityExtensionData {
+                        entity_uri: "spotify:track:ignored".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let entries = parse_extended_metadata_entries(response);
+        assert_eq!(
+            entries,
+            vec![
+                ExtendedMetadataEntry {
+                    kind: ExtensionKind::BEATS,
+                    entity_uri: "spotify:track:aaa".into(),
+                    status_code: Some(200),
+                    provider_error_status: None,
+                    etag: Some("etag-1".into()),
+                    cache_ttl_in_seconds: Some(600),
+                    type_url: Some("type.googleapis.com/mix.Beats".into()),
+                    data: Some(Bytes::from_static(&[1, 2, 3])),
+                },
+                ExtendedMetadataEntry {
+                    kind: ExtensionKind::BEATS,
+                    entity_uri: "spotify:playlist:default".into(),
+                    status_code: Some(200),
+                    provider_error_status: None,
+                    etag: None,
+                    cache_ttl_in_seconds: Some(3600),
+                    type_url: Some("type.googleapis.com/mix.MixState".into()),
+                    data: Some(Bytes::new()),
+                },
+                ExtendedMetadataEntry {
+                    kind: ExtensionKind::BEATS,
+                    entity_uri: "spotify:track:missing".into(),
+                    status_code: Some(404),
+                    provider_error_status: None,
+                    etag: None,
+                    cache_ttl_in_seconds: Some(3600),
+                    type_url: None,
+                    data: None,
+                },
+                ExtendedMetadataEntry {
+                    kind: ExtensionKind::BEATS,
+                    entity_uri: "spotify:track:noheader".into(),
+                    status_code: None,
+                    provider_error_status: None,
+                    etag: None,
+                    cache_ttl_in_seconds: Some(3600),
+                    type_url: None,
+                    data: None,
+                },
+                ExtendedMetadataEntry {
+                    kind: ExtensionKind::MIXABILITY,
+                    entity_uri: "spotify:track:provider_err".into(),
+                    status_code: None,
+                    provider_error_status: Some(503),
+                    etag: None,
+                    cache_ttl_in_seconds: None,
+                    type_url: None,
+                    data: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_extended_metadata_entries_treats_2xx_provider_status_as_ok() {
+        let response = BatchedExtensionResponse {
+            extended_metadata: vec![
+                EntityExtensionDataArray {
+                    header: MessageField::some(EntityExtensionDataArrayHeader {
+                        provider_error_status: 200,
+                        ..Default::default()
+                    }),
+                    extension_kind: EnumOrUnknown::new(ExtensionKind::BEATS),
+                    extension_data: vec![EntityExtensionData {
+                        header: MessageField::some(EntityExtensionDataHeader {
+                            status_code: 200,
+                            ..Default::default()
+                        }),
+                        entity_uri: "spotify:track:ok200".into(),
+                        extension_data: MessageField::some(Any {
+                            value: vec![42],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                EntityExtensionDataArray {
+                    header: MessageField::some(EntityExtensionDataArrayHeader {
+                        provider_error_status: 429,
+                        ..Default::default()
+                    }),
+                    extension_kind: EnumOrUnknown::new(ExtensionKind::CUEPOINTS),
+                    extension_data: vec![EntityExtensionData {
+                        header: MessageField::some(EntityExtensionDataHeader {
+                            status_code: 429,
+                            ..Default::default()
+                        }),
+                        entity_uri: "spotify:track:throttled".into(),
+                        extension_data: MessageField::none(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let entries = parse_extended_metadata_entries(response);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].provider_error_status, None);
+        assert_eq!(entries[0].data, Some(Bytes::from_static(&[42])));
+        assert_eq!(entries[1].provider_error_status, Some(429));
+        assert_eq!(entries[1].data, None);
     }
 }
