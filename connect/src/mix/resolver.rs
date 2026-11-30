@@ -897,13 +897,14 @@ fn vocal_prob_at(va: &VocalActivity, sec: f64) -> f64 {
     (f64::from(va.vocal_activity_probabilities[idx as usize]) / 100.0).clamp(0.0, 1.0)
 }
 
-/// Estimate vocal clash energy `mean_t(v_a(t) * v_b(t))` over an overlap window.
-pub fn vocal_clash_score(
+/// Estimate vocal clash energy `mean_u(v_a(sa + u * dur_a) * v_b(sb + u * dur_b))` over an overlap window.
+pub fn vocal_clash_score_pair(
     va_a: Option<&VocalActivity>,
     va_b: Option<&VocalActivity>,
     start_a_sec: f64,
     start_b_sec: f64,
-    dur_sec: f64,
+    dur_a_sec: f64,
+    dur_b_sec: f64,
 ) -> f64 {
     let (Some(a), Some(b)) = (va_a, va_b) else {
         return 0.0;
@@ -911,10 +912,78 @@ pub fn vocal_clash_score(
     const STEPS: usize = 16;
     let mut sum = 0.0;
     for i in 0..STEPS {
-        let dt = (i as f64 + 0.5) / STEPS as f64 * dur_sec;
-        sum += vocal_prob_at(a, start_a_sec + dt) * vocal_prob_at(b, start_b_sec + dt);
+        let u = (i as f64 + 0.5) / STEPS as f64;
+        sum += vocal_prob_at(a, start_a_sec + u * dur_a_sec)
+            * vocal_prob_at(b, start_b_sec + u * dur_b_sec);
     }
     sum / STEPS as f64
+}
+
+/// Estimate vocal clash energy `mean_t(v_a(t) * v_b(t))` over a shared-duration overlap window.
+pub fn vocal_clash_score(
+    va_a: Option<&VocalActivity>,
+    va_b: Option<&VocalActivity>,
+    start_a_sec: f64,
+    start_b_sec: f64,
+    dur_sec: f64,
+) -> f64 {
+    vocal_clash_score_pair(va_a, va_b, start_a_sec, start_b_sec, dur_sec, dur_sec)
+}
+
+/// Mean solo vocal activity probability over `[start_sec, start_sec + dur_sec]`.
+fn vocal_mean_density(va: Option<&VocalActivity>, start_sec: f64, dur_sec: f64) -> f64 {
+    let Some(v) = va else {
+        return 0.0;
+    };
+    const STEPS: usize = 16;
+    let mut sum = 0.0;
+    for i in 0..STEPS {
+        let u = (i as f64 + 0.5) / STEPS as f64;
+        sum += vocal_prob_at(v, start_sec + u * dur_sec);
+    }
+    sum / STEPS as f64
+}
+
+/// Measure the actual beat-grid span of `total_beats` beats starting near `start_sec`,
+/// falling back to `total_beats * 60.0 / fallback_bpm` if the grid is absent or anomalous.
+fn beat_grid_span_sec(
+    grid: Option<&BeatGrid>,
+    start_sec: f64,
+    total_beats: u32,
+    fallback_bpm: f64,
+) -> f64 {
+    let nominal = f64::from(total_beats) * 60.0 / fallback_bpm;
+    let Some(g) = grid else {
+        return nominal;
+    };
+    if g.beats.len() <= total_beats as usize {
+        return nominal;
+    }
+    let idx = g.beats.partition_point(|b| b.time_sec < start_sec);
+    let best_idx = if idx == 0 {
+        0
+    } else if idx >= g.beats.len() {
+        g.beats.len() - 1
+    } else if (g.beats[idx].time_sec - start_sec).abs()
+        < (g.beats[idx - 1].time_sec - start_sec).abs()
+    {
+        idx
+    } else {
+        idx - 1
+    };
+    if (g.beats[best_idx].time_sec - start_sec).abs() > 0.75 {
+        return nominal;
+    }
+    let end_idx = best_idx + total_beats as usize;
+    if end_idx >= g.beats.len() {
+        return nominal;
+    }
+    let span = g.beats[end_idx].time_sec - g.beats[best_idx].time_sec;
+    if span > nominal * 0.85 && span < nominal * 1.15 {
+        span
+    } else {
+        nominal
+    }
 }
 
 /// Estimate track duration in seconds from explicit `duration_ms`, falling back to the `BEATS` grid tail.
@@ -1052,12 +1121,12 @@ fn collect_in_cues(meta: &TrackMixMetadata, dur_b_sec: f64) -> Vec<(f64, f64)> {
 }
 
 fn cue_bonus(c: &Cuepoint, is_best: bool) -> f64 {
-    let mut s = c.confidence.clamp(0.0, 1.0) * 0.5;
+    let mut s = c.confidence.clamp(0.0, 1.0) * 0.35;
     if is_best {
-        s += 0.65;
+        s += 0.35;
     }
     if c.origin.enum_value_or_default() == Origin::HUMAN {
-        s += 0.25;
+        s += 0.10;
     }
     s
 }
@@ -1081,16 +1150,34 @@ pub fn synthesize_auto_transition(
 
     let bpm_a = effective_bpm(meta_a);
     let bpm_b = effective_bpm(meta_b);
-    let beatmatchable_genre = meta_a.beatmatchability.unwrap_or(1.0) >= 0.25
-        && meta_b.beatmatchability.unwrap_or(1.0) >= 0.25;
+    let max_ratio = config.max_bpm_ratio.max(1.0);
 
+    // Check both global BPM compatibility and local cuepoint tempo compatibility so tracks with
+    // section tempo shifts (e.g. half-time 87/174 BPM DnB with an averaged global BPM) do not
+    // falsely beatmatch outside the stretch budget.
     let beatmatch_bpm = match (bpm_a, bpm_b) {
-        (Some(ba), Some(bb)) if beatmatchable_genre => {
+        (Some(ba), Some(bb)) => {
             let folded_b = fold_bpm_octave(ba, bb);
-            let ratio = (folded_b / ba).max(ba / folded_b);
+            let global_ratio = (folded_b / ba).max(ba / folded_b);
+            let local_a = meta_a
+                .cuepoints
+                .as_ref()
+                .and_then(|c| c.best_fade_out_cuepoint.as_ref())
+                .map(|c| f64::from(c.tempo_bpm))
+                .filter(|&t| t > 20.0)
+                .unwrap_or(ba);
+            let local_b = meta_b
+                .cuepoints
+                .as_ref()
+                .and_then(|c| c.best_fade_in_cuepoint.as_ref())
+                .map(|c| f64::from(c.tempo_bpm))
+                .filter(|&t| t > 20.0)
+                .unwrap_or(bb);
+            let folded_local_b = fold_bpm_octave(local_a, local_b);
+            let local_ratio = (folded_local_b / local_a).max(local_a / folded_local_b);
             let stretch_allowed =
                 config.stretch_mode != TimeStretchMode::Off || (ba - folded_b).abs() <= 0.05;
-            if stretch_allowed && ratio <= config.max_bpm_ratio.max(1.0) {
+            if stretch_allowed && global_ratio.max(local_ratio) <= max_ratio {
                 Some((ba, bb, folded_b))
             } else {
                 None
@@ -1127,34 +1214,40 @@ pub fn synthesize_auto_transition(
             .map(|g| g.beats_per_bar)
             .filter(|&b| b == 3 || b == 4)
             .unwrap_or(4);
-        let avg_bpm = 0.5 * (ba + folded_b);
-        let sec_per_bar = f64::from(beats_per_bar) * 60.0 / avg_bpm;
 
-        // Harmonic clash prefers tighter overlap (4 bars); harmonic matches prefer 8-bar DJ blends.
-        let bar_candidates: &[u32] = if key_tier >= 3 { &[4, 8] } else { &[8, 4, 16] };
+        // Allow 2-bar tight blends for vocal-heavy radio edits up to 16-bar extended blends
+        // when tracks have long instrumental outros/intros and compatible harmony.
+        let bar_candidates: &[u32] = if key_tier >= 3 {
+            &[2, 4, 8]
+        } else {
+            &[2, 4, 8, 16]
+        };
 
-        let mut best: Option<(f64, f64, f64, u32)> = None;
-        for &(raw_end_a, score_a) in &out_cues {
-            let end_a = if dur_a_sec > 0.0 {
-                raw_end_a.min(dur_a_sec)
+        let mut best: Option<(f64, f64, f64, f64, u32)> = None;
+        for &(raw_mid_a, score_a) in &out_cues {
+            let mid_a = if dur_a_sec > 0.0 {
+                raw_mid_a.min(dur_a_sec)
             } else {
-                raw_end_a
+                raw_mid_a
             };
-            for &(raw_b, score_b) in &in_cues {
-                let start_b = meta_b
-                    .beats
-                    .as_ref()
-                    .map(|g| snap_to_downbeat(g, raw_b, 1.5))
-                    .unwrap_or(raw_b);
+            for &(raw_mid_b, score_b) in &in_cues {
                 for &bars in bar_candidates {
-                    let dur_sec = f64::from(bars) * sec_per_bar;
-                    if dur_sec > MAX_OVERLAP_SEC {
+                    let total_beats = bars * beats_per_bar;
+                    let nominal_a = f64::from(total_beats) * 60.0 / ba;
+                    let nominal_b = f64::from(total_beats) * 60.0 / folded_b;
+                    if 0.5 * (nominal_a + nominal_b) > MAX_OVERLAP_SEC {
                         continue;
                     }
-                    // Spotify `fade_out_cuepoint` marks the END of Track A's fade-out;
-                    // back-compute `start_a` in Track A's native tempo clock before snapping.
-                    let dur_a_native = f64::from(bars * beats_per_bar) * 60.0 / ba;
-                    let raw_start_a = end_a - dur_a_native;
+
+                    // Anchor `fade_out_cuepoint` at the transition midpoint (`u = 0.5`), clamping
+                    // backward if the cue sits close to EOF and penalizing severe edge clamping
+                    // so shorter bar counts win cleanly near track boundaries.
+                    let mut raw_start_a = mid_a - 0.5 * nominal_a;
+                    let mut clamp_a = 0.0;
+                    if dur_a_sec > 0.0 && raw_start_a + nominal_a > dur_a_sec + 0.5 {
+                        clamp_a = ((raw_start_a + nominal_a) - dur_a_sec) / nominal_a;
+                        raw_start_a = dur_a_sec - nominal_a;
+                    }
                     if raw_start_a < min_start_a_sec {
                         continue;
                     }
@@ -1166,54 +1259,109 @@ pub fn synthesize_auto_transition(
                     if start_a < min_start_a_sec {
                         continue;
                     }
-                    if dur_a_sec > 0.0 && start_a + dur_a_native > dur_a_sec + 0.5 {
-                        continue;
-                    }
-                    if dur_b_sec > 0.0 && start_b + dur_sec > dur_b_sec * 0.6 {
+                    let dur_a_native =
+                        beat_grid_span_sec(meta_a.beats.as_ref(), start_a, total_beats, ba);
+                    if dur_a_sec > 0.0 && start_a + dur_a_native > dur_a_sec + 0.75 {
                         continue;
                     }
 
-                    let clash = vocal_clash_score(
+                    // Anchor `fade_in_cuepoint` at the transition midpoint (`u = 0.5`), clamping
+                    // to track start when the cue sits inside the first half-overlap.
+                    let mut raw_start_b = raw_mid_b - 0.5 * nominal_b;
+                    let mut clamp_b = 0.0;
+                    if raw_start_b < 0.0 {
+                        clamp_b = (-raw_start_b) / nominal_b;
+                        raw_start_b = 0.0;
+                    }
+                    let start_b = meta_b
+                        .beats
+                        .as_ref()
+                        .map(|g| snap_to_downbeat(g, raw_start_b, 1.5))
+                        .unwrap_or(raw_start_b);
+                    let dur_b_native =
+                        beat_grid_span_sec(meta_b.beats.as_ref(), start_b, total_beats, folded_b);
+                    let dur_sec = 0.5 * (dur_a_native + dur_b_native);
+                    if dur_sec > MAX_OVERLAP_SEC {
+                        continue;
+                    }
+                    if dur_b_sec > 0.0 && start_b + dur_b_native > dur_b_sec * 0.6 {
+                        continue;
+                    }
+
+                    let clash = vocal_clash_score_pair(
                         meta_a.vocal_activity.as_ref(),
                         meta_b.vocal_activity.as_ref(),
                         start_a,
                         start_b,
-                        dur_sec,
+                        dur_a_native,
+                        dur_b_native,
                     );
-                    let bar_pref = match (bars, key_tier >= 3) {
-                        (8, false) => 0.30,
-                        (4, true) => 0.30,
-                        (4, false) => 0.15,
-                        (16, false) => 0.10,
+                    let solo_vocal = 0.5
+                        * (vocal_mean_density(
+                            meta_a.vocal_activity.as_ref(),
+                            start_a,
+                            dur_a_native,
+                        ) + vocal_mean_density(
+                            meta_b.vocal_activity.as_ref(),
+                            start_b,
+                            dur_b_native,
+                        ));
+
+                    // Prefer longer blends when instrumental & unclamped; scale vocal clash and
+                    // solo vocal penalties with overlap length so vocal-heavy tracks tighten to 2/4 bars.
+                    // Reserve 16-bar preference for extended mixes with long intros/outros so standard
+                    // 3-minute tracks default to 8 bars when vocal metadata is absent.
+                    let len_scale = f64::from(bars).log2() * 0.5;
+                    let extended_tracks = dur_a_sec >= 240.0 && dur_b_sec >= 240.0;
+                    let bar_pref = match bars {
+                        2 => 0.0,
+                        4 => 0.18,
+                        8 => 0.32,
+                        16 if extended_tracks => 0.40,
+                        16 => 0.24,
                         _ => 0.0,
                     };
+                    let harm_bonus = if key_tier <= 1 {
+                        if bars >= 8 { 0.10 } else { 0.0 }
+                    } else if key_tier >= 3 {
+                        if bars <= 4 { 0.15 } else { 0.0 }
+                    } else if bars <= 4 {
+                        0.06
+                    } else {
+                        0.0
+                    };
                     let out_pos_bonus = if dur_a_sec > 0.0 {
-                        (end_a / dur_a_sec).clamp(0.0, 1.0) * 0.35
+                        ((start_a + 0.5 * dur_a_native) / dur_a_sec).clamp(0.0, 1.0) * 0.20
                     } else {
                         0.0
                     };
                     let in_pos_penalty = if dur_b_sec > 0.0 {
-                        (start_b / dur_b_sec).clamp(0.0, 1.0) * 0.25
+                        ((start_b + 0.5 * dur_b_native) / dur_b_sec).clamp(0.0, 1.0) * 0.15
                     } else {
                         0.0
                     };
-                    let total_score =
-                        score_a + score_b + bar_pref + out_pos_bonus - in_pos_penalty - clash * 1.1;
-                    if best.is_none_or(|(bs, _, _, _)| total_score > bs) {
-                        best = Some((total_score, start_a, start_b, bars));
+                    let total_score = score_a + score_b + bar_pref + harm_bonus + out_pos_bonus
+                        - in_pos_penalty
+                        - 2.8 * clash * (1.0 + 0.5 * (len_scale - 1.0))
+                        - 0.55 * solo_vocal * len_scale
+                        - 1.8 * (clamp_a + clamp_b);
+                    if best.is_none_or(|(bs, _, _, _, _)| total_score > bs) {
+                        best = Some((total_score, start_a, start_b, dur_sec, bars));
                     }
                 }
             }
         }
 
-        if let Some((_, start_a, start_b, bars)) = best {
-            let preset = if key_tier >= 3 {
-                BuiltinPreset::BassSwapHpFilterIn
-            } else {
-                BuiltinPreset::BassSwap
+        if let Some((_, start_a, start_b, dur_sec, bars)) = best {
+            let preset = match (bars, key_tier) {
+                (2, 0..=1) => BuiltinPreset::SimpleFade,
+                (2, _) => BuiltinPreset::BassSwapLpFilterIn,
+                (8..=16, 0..=1) => BuiltinPreset::EqSwap,
+                (_, 0..=1) => BuiltinPreset::BassSwap,
+                (_, 2) => BuiltinPreset::BassSwapLpFilterIn,
+                (_, _) => BuiltinPreset::BassSwapHpFilterIn,
             };
             let (out_curves, in_curves) = curves_for_builtin_preset_bars(preset, Some(bars));
-            let dur_sec = f64::from(bars) * sec_per_bar;
             return Some(TransitionSpec {
                 start_a_frame: sec_to_frames(start_a),
                 start_b_frame: sec_to_frames(start_b),
@@ -1236,21 +1384,47 @@ pub fn synthesize_auto_transition(
         }
     }
 
-    // Non-beatmatched fallback (e.g. BPM ratio > max_bpm_ratio): smooth equal-power fade
-    // ending at Track A's `fade_out_cuepoint`.
-    let raw_end_a = out_cues[0].0;
+    // Non-beatmatched fallback (e.g. BPM ratio > max_bpm_ratio):
+    // Center a +/-2.5 s (5 s max) S-curve + midpoint bass-swap crossfade on Track A's latest
+    // outro cuepoint (clamped at EOF) and Track B's earliest intro cuepoint (clamped at 0 s).
+    let half_fade_sec = (DEFAULT_FALLBACK_FADE_MS.clamp(2_000, 6_000) as f64 / 1000.0) * 0.5;
+    let cue_a = meta_a
+        .cuepoints
+        .as_ref()
+        .and_then(|c| {
+            c.fade_out_cuepoints
+                .iter()
+                .map(|q| q.position_ms)
+                .max()
+                .or_else(|| c.best_fade_out_cuepoint.as_ref().map(|q| q.position_ms))
+        })
+        .map(|ms| ms.max(0) as f64 / 1000.0)
+        .unwrap_or_else(|| out_cues[0].0);
     let end_a = if dur_a_sec > 0.0 {
-        raw_end_a.min(dur_a_sec)
+        (cue_a + half_fade_sec).min(dur_a_sec)
     } else {
-        raw_end_a
+        cue_a + half_fade_sec
     };
-    let fade_ms = DEFAULT_FALLBACK_FADE_MS.clamp(2_000, 6_000);
-    let fade_sec = fade_ms as f64 / 1000.0;
+    let raw_start_a = (cue_a - half_fade_sec).max(0.0);
+    let fade_sec = (end_a - raw_start_a).clamp(2.0, half_fade_sec * 2.0);
     if end_a <= fade_sec + 1.0 {
         return None;
     }
     let start_a = end_a - fade_sec;
-    let mut start_b = in_cues[0].0;
+
+    let cue_b = meta_b
+        .cuepoints
+        .as_ref()
+        .and_then(|c| {
+            c.fade_in_cuepoints
+                .iter()
+                .map(|q| q.position_ms)
+                .min()
+                .or_else(|| c.best_fade_in_cuepoint.as_ref().map(|q| q.position_ms))
+        })
+        .map(|ms| ms.max(0) as f64 / 1000.0)
+        .unwrap_or_else(|| in_cues[0].0);
+    let mut start_b = (cue_b - half_fade_sec).max(0.0);
     if dur_b_sec > 0.0 && start_b + fade_sec > dur_b_sec {
         start_b = 0.0;
         if fade_sec >= dur_b_sec {
@@ -1263,7 +1437,7 @@ pub fn synthesize_auto_transition(
     Some(TransitionSpec {
         start_a_frame: sec_to_frames(start_a),
         start_b_frame: sec_to_frames(start_b),
-        duration_frames: ms_to_frames(fade_ms),
+        duration_frames: sec_to_frames(fade_sec),
         duration_beats: None,
         handoff_fraction: preset.handoff_fraction(),
         tempo: None,
@@ -1947,7 +2121,7 @@ mod tests {
     }
 
     #[test]
-    fn fade_out_cuepoint_near_track_end_aligns_as_overlap_end() {
+    fn fade_out_cuepoint_near_track_end_centers_midpoint_without_overflowing_eof() {
         let cfg = MixConfig::default();
         // Matches real Spotify `CUEPOINTS` where `best_fade_out_cuepoint` sits ~1.6 s before EOF.
         let meta_a = TrackMixMetadata {
@@ -1988,13 +2162,15 @@ mod tests {
         };
 
         let spec = synthesize_auto_transition(&meta_a, &meta_b, &cfg)
-            .expect("end-aligned fade_out_cuepoint near EOF must still synthesize");
+            .expect("fade_out_cuepoint near EOF must synthesize without overflow");
         let start_a_sec = spec.start_a_frame as f64 / f64::from(SAMPLE_RATE);
         let dur_sec = spec.duration_frames as f64 / f64::from(SAMPLE_RATE);
-        // 8 bars at 145 BPM is ~13.24 s, so start_a must land ~186 s (ending near 199.4 s).
+        let mid_a_sec = start_a_sec + 0.5 * dur_sec;
+        // With `best_out` only 1.6 s before EOF, a 2-bar blend (~3.3 s) centers right around
+        // 199.4 s without clamping away from the cuepoint or overflowing track A EOF.
         assert!(
-            start_a_sec > 180.0 && start_a_sec < 192.0,
-            "unexpected start_a_sec={start_a_sec}"
+            (mid_a_sec - 199.421).abs() <= 1.5,
+            "expected midpoint near 199.4 s, got start={start_a_sec}, dur={dur_sec}, mid={mid_a_sec}"
         );
         assert!(
             start_a_sec + dur_sec <= 201.5,
@@ -2002,15 +2178,90 @@ mod tests {
             start_a_sec + dur_sec
         );
 
-        // Non-beatmatched fallback must also back-compute `start_a = end_a - fade_sec`.
+        // Non-beatmatched fallback centers +/-2.5 s around `cue_a` clamped to EOF (`end_a = 201.0 s`,
+        // `start_a = 199.421 - 2.5 = 196.921 s`, `dur = 4.079 s`).
         let mut meta_slow = meta_b;
         meta_slow.bpm = Some(110.0);
         meta_slow.beats = Some(regular_beat_grid(110.0, 256.0));
         let spec_fb = synthesize_auto_transition(&meta_a, &meta_slow, &cfg)
-            .expect("non-beatmatched fallback must align end at best_fade_out_cuepoint");
+            .expect("non-beatmatched fallback must center around cue_a clamped to EOF");
         let fb_start_sec = spec_fb.start_a_frame as f64 / f64::from(SAMPLE_RATE);
         let fb_dur_sec = spec_fb.duration_frames as f64 / f64::from(SAMPLE_RATE);
-        assert!((fb_start_sec + fb_dur_sec - 199.421).abs() < 0.05);
+        assert!((fb_start_sec - 196.921).abs() < 0.05);
+        assert!((fb_start_sec + fb_dur_sec - 201.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn auto_synthesizer_checks_local_cue_tempo_and_allows_ten_percent_stretch() {
+        let cfg = MixConfig::default();
+
+        // 1. 126 -> 139 BPM (ratio 1.103 <= 1.112) beatmatches even when genre beatmatchability is 0.0.
+        let meta_a = TrackMixMetadata {
+            duration_ms: 220_000,
+            bpm: Some(126.0),
+            camelot_key: Some("8A".to_string()),
+            beats: Some(regular_beat_grid(126.0, 220.0)),
+            cuepoints: Some(Cuepoints {
+                best_fade_out_cuepoint: MessageField::some(Cuepoint {
+                    position_ms: 200_000,
+                    tempo_bpm: 126.0,
+                    confidence: 0.9,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            mixable: Some(true),
+            beatmatchability: Some(0.0),
+            ..Default::default()
+        };
+        let meta_b = TrackMixMetadata {
+            duration_ms: 210_000,
+            bpm: Some(139.0),
+            camelot_key: Some("8A".to_string()),
+            beats: Some(regular_beat_grid(139.0, 210.0)),
+            cuepoints: Some(Cuepoints {
+                best_fade_in_cuepoint: MessageField::some(Cuepoint {
+                    position_ms: 16_000,
+                    tempo_bpm: 139.0,
+                    confidence: 0.9,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            mixable: Some(true),
+            beatmatchability: Some(1.0),
+            ..Default::default()
+        };
+        let spec_bm = synthesize_auto_transition(&meta_a, &meta_b, &cfg)
+            .expect("10% tempo delta with beatmatchability=0.0 must still beatmatch");
+        assert!(spec_bm.tempo.as_ref().is_some_and(|t| t.beatmatched));
+
+        // 2. Global BPM looks close (138 vs 147.9, ratio 1.072), but local cuepoint tempo is
+        //    174 BPM DnB (ratio 1.261 > 1.112): must fall back to non-beatmatched crossfade.
+        let mut meta_dnb_a = meta_a;
+        meta_dnb_a.bpm = Some(138.0);
+        meta_dnb_a.beats = Some(regular_beat_grid(138.0, 220.0));
+        meta_dnb_a
+            .cuepoints
+            .as_mut()
+            .unwrap()
+            .best_fade_out_cuepoint
+            .as_mut()
+            .unwrap()
+            .tempo_bpm = 138.0;
+        let mut meta_dnb_b = meta_b;
+        meta_dnb_b.bpm = Some(147.87);
+        meta_dnb_b
+            .cuepoints
+            .as_mut()
+            .unwrap()
+            .best_fade_in_cuepoint
+            .as_mut()
+            .unwrap()
+            .tempo_bpm = 174.0;
+        let spec_dnb = synthesize_auto_transition(&meta_dnb_a, &meta_dnb_b, &cfg)
+            .expect("mismatched local cue tempo must synthesize non-beatmatched fallback");
+        assert!(spec_dnb.tempo.is_none());
     }
 
     #[test]

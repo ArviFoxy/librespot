@@ -242,7 +242,7 @@ pub struct TempoPlan {
     pub bpm_a: f64,
     pub bpm_b: f64,
     pub beatmatched: bool,
-    /// Maximum allowed tempo ratio (e.g. `1.08` for +/- 8%) after octave folding.
+    /// Maximum allowed tempo ratio (e.g. `1.112` for ~+/- 10%) after octave folding.
     pub max_bpm_ratio: f64,
     pub beats_a: Option<BeatGrid>,
     pub beats_b: Option<BeatGrid>,
@@ -255,7 +255,7 @@ impl TempoPlan {
             bpm_a,
             bpm_b,
             beatmatched: true,
-            max_bpm_ratio: 1.08,
+            max_bpm_ratio: 1.112,
             beats_a: None,
             beats_b: None,
             stretch_mode: TimeStretchMode::PitchPreserving,

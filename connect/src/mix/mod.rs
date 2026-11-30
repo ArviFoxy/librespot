@@ -41,7 +41,7 @@ impl FromStr for MixMode {
 pub struct MixConfig {
     /// Activation policy (`Off`, `Auto`, or `ForceAuto`).
     pub mode: MixMode,
-    /// Maximum allowed tempo stretch ratio after octave BPM folding (default: `1.08`, i.e., +/- 8%).
+    /// Maximum allowed tempo stretch ratio after octave BPM folding (default: `1.112`, i.e., ~+/- 10%).
     pub max_bpm_ratio: f64,
     /// Time-stretching engine used for beatmatched transitions.
     pub stretch_mode: TimeStretchMode,
@@ -53,7 +53,7 @@ impl Default for MixConfig {
     fn default() -> Self {
         Self {
             mode: MixMode::Auto,
-            max_bpm_ratio: 1.08,
+            max_bpm_ratio: 1.112,
             stretch_mode: TimeStretchMode::PitchPreserving,
             eq_topology: EqTopology::default(),
         }

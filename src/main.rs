@@ -705,7 +705,7 @@ async fn get_setup() -> Setup {
     .optopt(
         "",
         MIX_MAX_BPM_RATIO,
-        "Maximum BPM ratio for beatmatched transitions (1.0 - 1.5). Defaults to 1.08.",
+        "Maximum BPM ratio for beatmatched transitions (1.0 - 1.5). Defaults to 1.112.",
         "RATIO",
     )
     .optopt(
@@ -1596,7 +1596,7 @@ async fn get_setup() -> Setup {
                 match raw_ratio.parse::<f64>() {
                     Ok(v) if (1.0..=1.5).contains(&v) => cfg.max_bpm_ratio = v,
                     _ => {
-                        invalid_error_msg(MIX_MAX_BPM_RATIO, "", &raw_ratio, "1.0 - 1.5", "1.08");
+                        invalid_error_msg(MIX_MAX_BPM_RATIO, "", &raw_ratio, "1.0 - 1.5", "1.112");
                         exit(1);
                     }
                 }
