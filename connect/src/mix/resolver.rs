@@ -1,0 +1,2377 @@
+//! Transition metadata resolution, Spotify `transition_recipe` decoding,
+//! and client-side Auto DJ transition synthesis.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+};
+
+use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL, BASE64URL_NOPAD};
+use protobuf::Message;
+
+use crate::{
+    core::{Session, SpotifyId, SpotifyUri},
+    mix::{
+        MixConfig, MixMode,
+        presets::{
+            BuiltinPreset, bipolar_eq_semantics, bipolar_resonance_semantics,
+            curves_for_builtin_preset, curves_from_proto_preset_with_hint,
+        },
+    },
+    playback::{
+        SAMPLE_RATE,
+        mix::{
+            AutomationCurve, AutomationCurves, BeatGrid, BeatMarker, CurveInterpolation,
+            CurvePoint, DeckCurves, TempoPlan, TimeStretchMode, TransitionSpec,
+            beat_clock::fold_bpm_octave,
+        },
+    },
+    protocol::{
+        audio_attributes_v2::AudioAttributes,
+        automix_mode::{AutomixMode, AutomixStyle},
+        cuepoints::{Cuepoint, Cuepoints, Origin},
+        extension_kind::ExtensionKind,
+        mix_beats::Beats,
+        mix_state::MixState,
+        mix_vocal_activity::VocalActivity,
+        mixability::Mixability,
+        player::ProvidedTrack,
+        playlist4_external::SelectedListContent,
+        transition::{BeatmatchPreference, Transition},
+    },
+};
+
+const MAX_CACHED_TRACKS: usize = 128;
+const MAX_CACHED_CONTEXTS: usize = 32;
+const DEFAULT_FALLBACK_FADE_MS: u64 = 5_000;
+const MAX_OVERLAP_SEC: f64 = 32.0;
+
+/// Metadata keys checked on [`ProvidedTrack::metadata`] for user-made or backend transition recipes.
+const RECIPE_METADATA_KEYS: &[&str] = &[
+    "transition_recipe",
+    "automix.transition_recipe",
+    "automix.auto_transition_recipe",
+    "mix.transition_recipe",
+];
+
+/// Cached Spotify Mix analysis metadata for one track.
+#[derive(Debug, Clone, Default)]
+pub struct TrackMixMetadata {
+    /// Track duration in milliseconds (from `ConnectState` or audio analysis fallback).
+    pub duration_ms: u32,
+    /// Estimated tempo in beats per minute.
+    pub bpm: Option<f64>,
+    /// Camelot musical key notation (e.g. `"2B"`, `"11A"`).
+    pub camelot_key: Option<String>,
+    /// Per-beat timing grid from `ExtensionKind::BEATS`.
+    pub beats: Option<BeatGrid>,
+    /// Beat-grid hash used to validate cached transitions.
+    pub beats_hash: Option<String>,
+    /// Fade-in / fade-out cuepoint candidates from `ExtensionKind::CUEPOINTS`.
+    pub cuepoints: Option<Cuepoints>,
+    /// Windowed vocal presence probabilities from `ExtensionKind::VOCAL_ACTIVITY`.
+    pub vocal_activity: Option<VocalActivity>,
+    /// Whether Spotify considers this track suitable for mixing.
+    pub mixable: Option<bool>,
+    /// Genre-derived beatmatchability score in `[0.0, 1.0]`.
+    pub beatmatchability: Option<f64>,
+    /// Legacy/hint automix style from `ExtensionKind::AUTOMIX_MODE`.
+    pub automix_style: Option<AutomixStyle>,
+}
+
+/// Tri-state Mix mode signal extracted from Connect `modes`, context metadata, and track metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMixSignal {
+    /// Context/session explicitly enables Mix transitions.
+    Enabled,
+    /// User/session explicitly toggled Mix OFF (must override playlist `MIX_STATE.is_mixed` in Auto mode).
+    Disabled,
+    /// No explicit signal in Connect state; consult playlist `MIX_STATE`.
+    Unspecified,
+}
+
+/// Request snapshot captured from `ConnectState` to resolve the upcoming `(current -> next)` transition.
+#[derive(Debug, Clone)]
+pub struct TransitionResolveRequest {
+    /// Monotonic generation ID used to drop stale async resolutions.
+    pub generation: u64,
+    /// Active context URI (e.g. `spotify:playlist:...`).
+    pub context_uri: String,
+    /// Whether `ConnectState` modes or context metadata signal Mix ON, OFF, or unspecified.
+    pub context_mix_signal: ContextMixSignal,
+    /// Outgoing track URI.
+    pub current_track_id: SpotifyUri,
+    /// Outgoing track playlist row UID (when available).
+    pub current_row_uid: String,
+    /// Outgoing track duration in milliseconds (0 if unknown yet).
+    pub current_duration_ms: u32,
+    /// Outgoing track metadata map from `ProvidedTrack`.
+    pub current_metadata: HashMap<String, String>,
+    /// Incoming track URI.
+    pub next_track_id: SpotifyUri,
+    /// Incoming track playlist row UID (when available).
+    pub next_row_uid: String,
+    /// Incoming track duration in milliseconds (0 if unknown yet).
+    pub next_duration_ms: u32,
+    /// Incoming track metadata map from `ProvidedTrack`.
+    pub next_metadata: HashMap<String, String>,
+}
+
+/// Resolved result sent back from the background resolver to `SpircTask`.
+#[derive(Debug, Clone)]
+pub struct TransitionResolveResult {
+    /// Generation ID echoed from [`TransitionResolveRequest::generation`].
+    pub generation: u64,
+    /// Outgoing track URI this transition was resolved for.
+    pub current_track_id: SpotifyUri,
+    /// Incoming track URI this transition was resolved for.
+    pub next_track_id: SpotifyUri,
+    /// Resolved transition specification, or `None` for normal gapless playback.
+    pub spec: Option<TransitionSpec>,
+}
+
+/// Classify whether Connect state `modes`, context metadata, or track metadata explicitly enable
+/// or disable Mix mode. Session `modes` takes highest precedence so turning Mix OFF overrides
+/// static playlist `MIX_STATE.is_mixed` or previously transferred `audio.fade_*` metadata.
+pub fn classify_context_mix_signal(
+    modes: Option<&HashMap<String, String>>,
+    context_metadata: Option<&HashMap<String, String>>,
+    current_track: Option<&ProvidedTrack>,
+    next_track: Option<&ProvidedTrack>,
+) -> ContextMixSignal {
+    let classify_map = |m: &HashMap<String, String>| -> ContextMixSignal {
+        if let Some(v) = m.get("automix.mode") {
+            let l = v.trim().to_ascii_lowercase();
+            if matches!(l.as_str(), "mixed" | "on" | "true" | "auto") {
+                return ContextMixSignal::Enabled;
+            }
+            if matches!(l.as_str(), "off" | "none" | "disabled" | "false") {
+                return ContextMixSignal::Disabled;
+            }
+        }
+        if let Some(v) = m.get("mix") {
+            let l = v.trim().to_ascii_lowercase();
+            if matches!(l.as_str(), "on" | "true" | "mixed") {
+                return ContextMixSignal::Enabled;
+            }
+            if matches!(l.as_str(), "off" | "false" | "disabled" | "none") {
+                return ContextMixSignal::Disabled;
+            }
+        }
+        for key in ["is_mixed", "mixer_enabled"] {
+            if let Some(v) = m.get(key) {
+                let l = v.trim().to_ascii_lowercase();
+                if l == "true" || l == "1" {
+                    return ContextMixSignal::Enabled;
+                }
+                if l == "false" || l == "0" {
+                    return ContextMixSignal::Disabled;
+                }
+            }
+        }
+        ContextMixSignal::Unspecified
+    };
+
+    if let Some(m) = modes {
+        let sig = classify_map(m);
+        if sig != ContextMixSignal::Unspecified {
+            return sig;
+        }
+    }
+    if let Some(m) = context_metadata {
+        let sig = classify_map(m);
+        if sig != ContextMixSignal::Unspecified {
+            return sig;
+        }
+    }
+
+    let has_track_mix_data = |t: &ProvidedTrack| {
+        RECIPE_METADATA_KEYS
+            .iter()
+            .any(|k| t.metadata.get(*k).is_some_and(|v| !v.is_empty()))
+            || t.metadata
+                .get("audio.fade_out_start_time")
+                .is_some_and(|v| !v.is_empty())
+            || t.metadata
+                .get("audio.fade_in_start_time")
+                .is_some_and(|v| !v.is_empty())
+    };
+    if current_track.is_some_and(has_track_mix_data) || next_track.is_some_and(has_track_mix_data) {
+        ContextMixSignal::Enabled
+    } else {
+        ContextMixSignal::Unspecified
+    }
+}
+
+/// Decode a base64-encoded `spotify.automix.proto.Transition` (`transition_recipe`).
+pub fn decode_transition_recipe(encoded: &str) -> Option<Transition> {
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for enc in [BASE64, BASE64_NOPAD, BASE64URL, BASE64URL_NOPAD] {
+        if let Ok(bytes) = enc.decode(trimmed.as_bytes()) {
+            if let Ok(transition) = Transition::parse_from_bytes(&bytes) {
+                if transition.overlap.is_some() {
+                    return Some(transition);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse a Camelot key string such as `"2B"` or `"11A"` into `(hour 1..=12, is_major)`.
+pub fn parse_camelot_key(key: &str) -> Option<(u8, bool)> {
+    let s = key.trim().to_ascii_uppercase();
+    if s.len() < 2 || s.len() > 3 {
+        return None;
+    }
+    let mode_char = s.chars().last()?;
+    let is_major = match mode_char {
+        'A' => false,
+        'B' => true,
+        _ => return None,
+    };
+    let num: u8 = s[..s.len() - 1].parse().ok()?;
+    if (1..=12).contains(&num) {
+        Some((num, is_major))
+    } else {
+        None
+    }
+}
+
+/// Harmonic compatibility tier on the Camelot wheel (`0` = identical, `1` = +/- 1 or relative A/B,
+/// `2` = energy boost +/- 2, `3` = distant/clashing).
+pub fn camelot_compatibility_tier(key_a: Option<&str>, key_b: Option<&str>) -> u8 {
+    let (Some((na, ma)), Some((nb, mb))) = (
+        key_a.and_then(parse_camelot_key),
+        key_b.and_then(parse_camelot_key),
+    ) else {
+        return 1; // Neutral when key metadata is absent.
+    };
+    let diff = na.abs_diff(nb);
+    let wheel_dist = diff.min(12 - diff);
+    match (wheel_dist, ma == mb) {
+        (0, true) => 0,
+        (0, false) | (1, true) => 1,
+        (2, true) | (1, false) => 2,
+        _ => 3,
+    }
+}
+
+#[inline]
+fn ms_to_frames(ms: u64) -> u64 {
+    (ms.saturating_mul(u64::from(SAMPLE_RATE))) / 1000
+}
+
+#[inline]
+fn sec_to_frames(sec: f64) -> u64 {
+    (sec.max(0.0) * f64::from(SAMPLE_RATE)).round() as u64
+}
+
+/// Track identity and cached analysis metadata passed to [`transition_proto_to_spec`].
+#[derive(Debug, Clone, Copy)]
+pub struct TrackTransitionContext<'a> {
+    /// Canonical Spotify track URI (empty to skip URI validation).
+    pub track_uri: &'a str,
+    /// Playlist row UID (empty to skip row validation).
+    pub row_uid: &'a str,
+    /// Cached track analysis metadata.
+    pub meta: &'a TrackMixMetadata,
+}
+
+/// Translate an explicit Spotify [`Transition`] protobuf message (from a user-made
+/// `transition_recipe` or backend payload) into a [`TransitionSpec`].
+///
+/// Validates track URIs and playlist row UIDs when present so reordered playlists never apply
+/// a stale transition recipe to the wrong adjacent track pair.
+pub fn transition_proto_to_spec(
+    proto: &Transition,
+    track_a: TrackTransitionContext<'_>,
+    track_b: TrackTransitionContext<'_>,
+    config: &MixConfig,
+) -> Option<TransitionSpec> {
+    let overlap = proto.overlap.as_ref()?;
+    let track_a_uri = track_a.track_uri;
+    let row_a_uid = track_a.row_uid;
+    let meta_a = track_a.meta;
+    let track_b_uri = track_b.track_uri;
+    let row_b_uid = track_b.row_uid;
+    let meta_b = track_b.meta;
+
+    if !overlap.track_a_uri.is_empty() && overlap.track_a_uri != track_a_uri {
+        debug!(
+            "Skipping transition recipe: track_a_uri mismatch ({} != {track_a_uri})",
+            overlap.track_a_uri
+        );
+        return None;
+    }
+    if !overlap.track_b_uri.is_empty() && overlap.track_b_uri != track_b_uri {
+        debug!(
+            "Skipping transition recipe: track_b_uri mismatch ({} != {track_b_uri})",
+            overlap.track_b_uri
+        );
+        return None;
+    }
+    if !overlap.track_a_row_id.is_empty()
+        && !row_a_uid.is_empty()
+        && overlap.track_a_row_id != row_a_uid
+    {
+        debug!(
+            "Skipping transition recipe: track_a_row_id mismatch ({} != {row_a_uid})",
+            overlap.track_a_row_id
+        );
+        return None;
+    }
+    if !overlap.track_b_row_id.is_empty()
+        && !row_b_uid.is_empty()
+        && overlap.track_b_row_id != row_b_uid
+    {
+        debug!(
+            "Skipping transition recipe: track_b_row_id mismatch ({} != {row_b_uid})",
+            overlap.track_b_row_id
+        );
+        return None;
+    }
+
+    let start_a_ms = overlap.start_a_ms.max(0) as u64;
+    let start_b_ms = overlap.start_b_ms.max(0) as u64;
+    let duration_ms = overlap.duration_ms.max(0) as u64;
+    if duration_ms < 250 {
+        return None;
+    }
+
+    let want_beatmatch = match proto.beatmatch_preference.enum_value_or_default() {
+        BeatmatchPreference::BEATMATCH_PREFERENCE_OFF => false,
+        BeatmatchPreference::BEATMATCH_PREFERENCE_ON => true,
+        BeatmatchPreference::BEATMATCH_PREFERENCE_AUTO => overlap.is_beatmatched,
+    };
+
+    let (out_curves, in_curves, handoff_fraction) = proto
+        .preset
+        .as_ref()
+        .map(|p| curves_from_proto_preset_with_hint(p, want_beatmatch))
+        .unwrap_or_else(|| {
+            let (o, i) = curves_for_builtin_preset(BuiltinPreset::BassSwap);
+            (o, i, BuiltinPreset::BassSwap.handoff_fraction())
+        });
+
+    let scale_bpm = |raw: f64, speed_opt: Option<f32>, item_speed: f64| -> f64 {
+        let mut s = 1.0;
+        if let Some(sp) = speed_opt {
+            let sp = f64::from(sp);
+            if sp.is_finite() && (0.5..=2.0).contains(&sp) {
+                s *= sp;
+            }
+        }
+        if item_speed.is_finite() && (0.5..=2.0).contains(&item_speed) {
+            s *= item_speed;
+        }
+        raw * s
+    };
+
+    let bpm_a = if overlap.bpm_a > 20.0 {
+        Some(scale_bpm(
+            f64::from(overlap.bpm_a),
+            overlap.speed_a,
+            overlap.item_speed_a,
+        ))
+    } else {
+        meta_a.bpm
+    };
+    let bpm_b = if overlap.bpm_b > 20.0 {
+        Some(scale_bpm(
+            f64::from(overlap.bpm_b),
+            overlap.speed_b,
+            overlap.item_speed_b,
+        ))
+    } else {
+        meta_b.bpm
+    };
+
+    let beats_per_bar = meta_a
+        .beats
+        .as_ref()
+        .map(|g| g.beats_per_bar)
+        .filter(|&b| b > 0)
+        .unwrap_or(4);
+    let duration_beats = overlap
+        .duration_bars
+        .filter(|&bars| bars > 0)
+        .map(|bars| f64::from(bars) * f64::from(beats_per_bar));
+
+    let tempo = if want_beatmatch && config.stretch_mode != TimeStretchMode::Off {
+        if let (Some(ba), Some(bb)) = (bpm_a, bpm_b) {
+            Some(TempoPlan {
+                bpm_a: ba,
+                bpm_b: bb,
+                beatmatched: true,
+                max_bpm_ratio: config.max_bpm_ratio,
+                beats_a: meta_a.beats.clone(),
+                beats_b: meta_b.beats.clone(),
+                stretch_mode: config.stretch_mode,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Some(TransitionSpec {
+        start_a_frame: ms_to_frames(start_a_ms),
+        start_b_frame: ms_to_frames(start_b_ms),
+        duration_frames: ms_to_frames(duration_ms),
+        duration_beats,
+        handoff_fraction,
+        tempo,
+        out_curves,
+        in_curves,
+        eq_topology: config.eq_topology,
+    })
+}
+
+/// Parse Spotify's `audio.fade_*` JSON curve array into protocol-agnostic [`AutomationCurves`].
+///
+/// Expected schema (as transferred on `ProvidedTrack.metadata`):
+/// `[{"start_point": 0.0, "end_point": 0.5, "fade_curve": [{"x": 0.0, "y": 1.0}, ...]}, ...]`.
+/// Two-point segments are piecewise linear; 4-point (and `3k + 1`-point) segments are cubic Bézier.
+pub fn parse_fade_json_curves(raw_json: &str) -> Option<AutomationCurves> {
+    let val: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    let arr = val.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+
+    let mut curves = Vec::with_capacity(arr.len());
+    for seg in arr {
+        let start = seg.get("start_point")?.as_f64()?;
+        let end = seg.get("end_point")?.as_f64()?;
+        if !start.is_finite() || !end.is_finite() || end < start {
+            return None;
+        }
+        let pts_arr = seg.get("fade_curve")?.as_array()?;
+        if pts_arr.is_empty() {
+            continue;
+        }
+        let mut points = Vec::with_capacity(pts_arr.len());
+        for pt in pts_arr {
+            let x = pt.get("x")?.as_f64()?;
+            let y = pt.get("y")?.as_f64()?;
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            points.push(CurvePoint { x, y });
+        }
+        let interpolation = if points.len() >= 4 && (points.len() - 1) % 3 == 0 {
+            CurveInterpolation::CubicBezier
+        } else {
+            CurveInterpolation::Linear
+        };
+        curves.push(AutomationCurve {
+            points,
+            start,
+            end,
+            interpolation,
+        });
+    }
+
+    if curves.is_empty() {
+        return None;
+    }
+
+    Some(AutomationCurves {
+        curves,
+        minimum: 0.0,
+        maximum: 1.0,
+    })
+}
+
+fn parse_ms_meta(map: &HashMap<String, String>, key: &str) -> Option<u64> {
+    let raw = map.get(key)?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    raw.parse::<u64>().ok().or_else(|| {
+        raw.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.round() as u64)
+    })
+}
+
+fn parse_deck_fade_curves(map: &HashMap<String, String>, dir: &str) -> DeckCurves {
+    let key = |suffix: &str| format!("audio.fade_{dir}_{suffix}");
+    let mut deck = DeckCurves {
+        volume: map
+            .get(&key("curves"))
+            .and_then(|s| parse_fade_json_curves(s)),
+        eq_low: map
+            .get(&key("eq_low_gain_curves"))
+            .and_then(|s| parse_fade_json_curves(s)),
+        eq_mid: map
+            .get(&key("eq_mid_gain_curves"))
+            .and_then(|s| parse_fade_json_curves(s)),
+        eq_high: map
+            .get(&key("eq_high_gain_curves"))
+            .and_then(|s| parse_fade_json_curves(s)),
+        filter_cutoff: map
+            .get(&key("filter_cutoff_curves"))
+            .and_then(|s| parse_fade_json_curves(s)),
+        filter_resonance: map
+            .get(&key("filter_resonance_curves"))
+            .and_then(|s| parse_fade_json_curves(s)),
+        ..Default::default()
+    };
+
+    if deck.eq_low.is_some() || deck.eq_mid.is_some() || deck.eq_high.is_some() {
+        deck.eq_semantics = Some(bipolar_eq_semantics());
+    }
+    if deck.filter_resonance.is_some() {
+        deck.filter_resonance_semantics = Some(bipolar_resonance_semantics());
+    }
+    deck
+}
+
+/// Build a [`TransitionSpec`] from Spotify's pre-computed `audio.fade_*` track metadata
+/// (sent on `ProvidedTrack.metadata` during Connect playback transfer).
+///
+/// Enforces pair consistency via `audio.fade_out_uri` (when present) and `audio.fade_overlap`
+/// matching `audio.fade_out_duration` within 500 ms so manual queue insertions or reorders
+/// cleanly fall back to Auto DJ synthesis instead of applying stale curves to the wrong track.
+pub fn transition_from_fade_metadata(
+    track_a: TrackTransitionContext<'_>,
+    meta_a_map: &HashMap<String, String>,
+    track_b: TrackTransitionContext<'_>,
+    meta_b_map: &HashMap<String, String>,
+    config: &MixConfig,
+) -> Option<TransitionSpec> {
+    let start_a_ms = parse_ms_meta(meta_a_map, "audio.fade_out_start_time")?;
+    let fade_out_dur_ms = parse_ms_meta(meta_a_map, "audio.fade_out_duration")?;
+    if !(250..=45_000).contains(&fade_out_dur_ms) {
+        return None;
+    }
+
+    if let Some(target_uri) = meta_a_map.get("audio.fade_out_uri") {
+        if !target_uri.is_empty()
+            && !track_b.track_uri.is_empty()
+            && target_uri != track_b.track_uri
+        {
+            debug!(
+                "Skipping transferred fade metadata: audio.fade_out_uri mismatch ({target_uri} != {})",
+                track_b.track_uri
+            );
+            return None;
+        }
+    }
+
+    let fade_overlap_ms = parse_ms_meta(meta_b_map, "audio.fade_overlap");
+    let fade_in_dur_ms = parse_ms_meta(meta_b_map, "audio.fade_in_duration");
+    if fade_overlap_ms.is_none() && fade_in_dur_ms.is_none() {
+        return None;
+    }
+
+    if let Some(overlap_ms) = fade_overlap_ms {
+        if overlap_ms.abs_diff(fade_out_dur_ms) > 500 {
+            debug!(
+                "Skipping transferred fade metadata: fade_overlap ({overlap_ms} ms) != fade_out_duration ({fade_out_dur_ms} ms)"
+            );
+            return None;
+        }
+    }
+
+    let start_b_ms = parse_ms_meta(meta_b_map, "audio.fade_in_start_time").unwrap_or(0);
+    let fade_in_dur_ms =
+        fade_in_dur_ms.unwrap_or_else(|| fade_overlap_ms.unwrap_or(fade_out_dur_ms));
+    if !(250..=45_000).contains(&fade_in_dur_ms) {
+        return None;
+    }
+
+    let out_curves = parse_deck_fade_curves(meta_a_map, "out");
+    let in_curves = parse_deck_fade_curves(meta_b_map, "in");
+
+    let bpm_a = effective_bpm(track_a.meta);
+    let bpm_b = effective_bpm(track_b.meta);
+    let beatmatchable_genre = track_a.meta.beatmatchability.unwrap_or(1.0) >= 0.25
+        && track_b.meta.beatmatchability.unwrap_or(1.0) >= 0.25;
+
+    let (tempo, duration_beats, duration_ms) = match (bpm_a, bpm_b) {
+        (Some(ba), Some(bb)) if config.stretch_mode != TimeStretchMode::Off => {
+            let folded_b = fold_bpm_octave(ba, bb);
+            let bpm_ratio = (folded_b / ba).max(ba / folded_b);
+            let dur_ratio = fade_out_dur_ms as f64 / fade_in_dur_ms as f64;
+            let expected_dur_ratio = folded_b / ba;
+            let durations_match_bpm = fade_out_dur_ms != fade_in_dur_ms
+                && (dur_ratio / expected_dur_ratio - 1.0).abs() <= 0.06;
+            let same_bpm_beatmatched =
+                (ba - folded_b).abs() <= 0.75 && beatmatchable_genre && fade_out_dur_ms >= 4_000;
+
+            if bpm_ratio <= config.max_bpm_ratio.max(1.0)
+                && (durations_match_bpm || same_bpm_beatmatched)
+            {
+                let beats_per_bar = track_a
+                    .meta
+                    .beats
+                    .as_ref()
+                    .map(|g| g.beats_per_bar)
+                    .filter(|&b| b == 3 || b == 4)
+                    .unwrap_or(4);
+                let raw_beats = (fade_out_dur_ms as f64 / 1000.0) * ba / 60.0;
+                let nearest_bar_beats =
+                    (raw_beats / f64::from(beats_per_bar)).round() * f64::from(beats_per_bar);
+                let snapped_beats = if nearest_bar_beats >= f64::from(beats_per_bar)
+                    && (raw_beats - nearest_bar_beats).abs() <= 0.75
+                {
+                    Some(nearest_bar_beats)
+                } else if raw_beats >= 4.0 {
+                    Some(raw_beats.round())
+                } else {
+                    None
+                };
+
+                let avg_dur_ms = (fade_out_dur_ms + fade_in_dur_ms) / 2;
+                (
+                    Some(TempoPlan {
+                        bpm_a: ba,
+                        bpm_b: bb,
+                        beatmatched: true,
+                        max_bpm_ratio: config.max_bpm_ratio,
+                        beats_a: track_a.meta.beats.clone(),
+                        beats_b: track_b.meta.beats.clone(),
+                        stretch_mode: config.stretch_mode,
+                    }),
+                    snapped_beats,
+                    avg_dur_ms,
+                )
+            } else {
+                (None, None, fade_overlap_ms.unwrap_or(fade_out_dur_ms))
+            }
+        }
+        _ => (None, None, fade_overlap_ms.unwrap_or(fade_out_dur_ms)),
+    };
+
+    Some(TransitionSpec {
+        start_a_frame: ms_to_frames(start_a_ms),
+        start_b_frame: ms_to_frames(start_b_ms),
+        duration_frames: ms_to_frames(duration_ms),
+        duration_beats,
+        handoff_fraction: 0.5,
+        tempo,
+        out_curves,
+        in_curves,
+        eq_topology: config.eq_topology,
+    })
+}
+
+/// Estimate effective BPM from `AudioAttributes`, `Cuepoints`, or median `BeatGrid` spacing.
+fn effective_bpm(meta: &TrackMixMetadata) -> Option<f64> {
+    if let Some(bpm) = meta.bpm.filter(|&b| (30.0..=260.0).contains(&b)) {
+        return Some(bpm);
+    }
+    if let Some(ref cues) = meta.cuepoints {
+        for c in cues
+            .best_fade_out_cuepoint
+            .as_ref()
+            .into_iter()
+            .chain(cues.best_fade_in_cuepoint.as_ref())
+        {
+            let b = f64::from(c.tempo_bpm);
+            if (30.0..=260.0).contains(&b) {
+                return Some(b);
+            }
+        }
+    }
+    if let Some(ref grid) = meta.beats {
+        if grid.beats.len() >= 4 {
+            let mut durs: Vec<f64> = grid
+                .beats
+                .windows(2)
+                .map(|w| w[1].time_sec - w[0].time_sec)
+                .filter(|&d| (0.2..=2.0).contains(&d))
+                .collect();
+            if !durs.is_empty() {
+                durs.sort_by(f64::total_cmp);
+                let med = durs[durs.len() / 2];
+                return Some(60.0 / med);
+            }
+        }
+    }
+    None
+}
+
+/// Snap a cue timestamp (seconds) to the nearest high-confidence downbeat (`beat_in_bar == 1`)
+/// within `max_snap_sec`, falling back to nearest beat if no downbeat is nearby.
+fn snap_to_downbeat(grid: &BeatGrid, target_sec: f64, max_snap_sec: f64) -> f64 {
+    if grid.beats.is_empty() {
+        return target_sec;
+    }
+    let best_downbeat = grid
+        .beats
+        .iter()
+        .filter(|b| b.beat_in_bar == 1 && (b.time_sec - target_sec).abs() <= max_snap_sec)
+        .min_by(|a, b| {
+            let sa = (a.time_sec - target_sec).abs() - f64::from(a.downbeat_confidence) * 0.25;
+            let sb = (b.time_sec - target_sec).abs() - f64::from(b.downbeat_confidence) * 0.25;
+            sa.total_cmp(&sb)
+        });
+    if let Some(db) = best_downbeat {
+        return db.time_sec;
+    }
+    grid.beats
+        .iter()
+        .filter(|b| (b.time_sec - target_sec).abs() <= max_snap_sec)
+        .min_by(|a, b| {
+            (a.time_sec - target_sec)
+                .abs()
+                .total_cmp(&(b.time_sec - target_sec).abs())
+        })
+        .map(|b| b.time_sec)
+        .unwrap_or(target_sec)
+}
+
+/// Evaluate vocal probability in `[0.0, 1.0]` at timestamp `sec`.
+fn vocal_prob_at(va: &VocalActivity, sec: f64) -> f64 {
+    if va.vocal_activity_probabilities.is_empty()
+        || va.source_sample_rate_hz <= 0.0
+        || va.samples_between_windows <= 0
+    {
+        return 0.0;
+    }
+    let sample = sec * f64::from(va.source_sample_rate_hz);
+    let idx = ((sample - f64::from(va.first_window_sample_start))
+        / f64::from(va.samples_between_windows))
+    .round() as isize;
+    if idx < 0 || idx as usize >= va.vocal_activity_probabilities.len() {
+        return 0.0;
+    }
+    // Spotify encodes `vocal_activity_probabilities` as integer percentages in `[0, 100]`.
+    (f64::from(va.vocal_activity_probabilities[idx as usize]) / 100.0).clamp(0.0, 1.0)
+}
+
+/// Estimate vocal clash energy `mean_t(v_a(t) * v_b(t))` over an overlap window.
+fn vocal_clash_score(
+    va_a: Option<&VocalActivity>,
+    va_b: Option<&VocalActivity>,
+    start_a_sec: f64,
+    start_b_sec: f64,
+    dur_sec: f64,
+) -> f64 {
+    let (Some(a), Some(b)) = (va_a, va_b) else {
+        return 0.0;
+    };
+    const STEPS: usize = 16;
+    let mut sum = 0.0;
+    for i in 0..STEPS {
+        let dt = (i as f64 + 0.5) / STEPS as f64 * dur_sec;
+        sum += vocal_prob_at(a, start_a_sec + dt) * vocal_prob_at(b, start_b_sec + dt);
+    }
+    sum / STEPS as f64
+}
+
+/// Estimate track duration in seconds from explicit `duration_ms`, falling back to the `BEATS` grid tail.
+fn effective_duration_sec(meta: &TrackMixMetadata) -> f64 {
+    if meta.duration_ms > 0 {
+        return f64::from(meta.duration_ms) / 1000.0;
+    }
+    if let Some(ref grid) = meta.beats {
+        if let Some(last) = grid.beats.last() {
+            let end = last.time_sec + last.duration_sec.max(0.0);
+            if end > 1.0 {
+                return end;
+            }
+        }
+    }
+    0.0
+}
+
+fn collect_out_cues(meta: &TrackMixMetadata, dur_a_sec: f64) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    if let Some(ref cues) = meta.cuepoints {
+        let best_out_sec = cues
+            .best_fade_out_cuepoint
+            .as_ref()
+            .map(|c| c.position_ms.max(0) as f64 / 1000.0);
+
+        if let Some(best) = cues.best_fade_out_cuepoint.as_ref() {
+            let sec = best.position_ms.max(0) as f64 / 1000.0;
+            if dur_a_sec <= 45.0 || sec >= 12.0 {
+                out.push((sec, cue_bonus(best, true)));
+            }
+        }
+
+        // Spotify's `fade_out_cuepoints` lists phrase boundaries spanning the entire track
+        // (for the manual mix editor), not only the outro. Restrict secondary Auto DJ
+        // candidates to the outro region so vocal-clash scoring cannot cut off most of a song.
+        let best_in_a_sec = cues
+            .best_fade_in_cuepoint
+            .as_ref()
+            .map(|c| c.position_ms.max(0) as f64 / 1000.0);
+        let min_out_end_sec = if dur_a_sec > 0.0 {
+            let mut floor = (dur_a_sec * 0.65).max(dur_a_sec - 90.0);
+            if let Some(best_sec) = best_out_sec {
+                if best_sec >= dur_a_sec * 0.45 && best_sec < floor {
+                    floor = (best_sec - 16.0).max(dur_a_sec * 0.45);
+                }
+            }
+            if let Some(in_sec) = best_in_a_sec {
+                if dur_a_sec >= 45.0 {
+                    floor = floor.max((in_sec + 24.0).min(dur_a_sec * 0.65));
+                }
+            }
+            floor
+        } else if let Some(best_sec) = best_out_sec {
+            (best_sec * 0.75).max(best_sec - 60.0)
+        } else {
+            let max_sec = cues
+                .fade_out_cuepoints
+                .iter()
+                .map(|c| c.position_ms.max(0) as f64 / 1000.0)
+                .fold(0.0_f64, f64::max);
+            (max_sec * 0.75).max(max_sec - 60.0)
+        };
+
+        for c in &cues.fade_out_cuepoints {
+            let sec = c.position_ms.max(0) as f64 / 1000.0;
+            if sec < min_out_end_sec {
+                continue;
+            }
+            if out.iter().all(|&(t, _)| (t - sec).abs() > 0.5) {
+                out.push((sec, cue_bonus(c, false)));
+            }
+        }
+
+        // Safety fallback if every cuepoint was filtered out: keep the latest phrase cuepoint.
+        if out.is_empty() {
+            if let Some(latest) = cues.fade_out_cuepoints.iter().max_by_key(|c| c.position_ms) {
+                let sec = latest.position_ms.max(0) as f64 / 1000.0;
+                out.push((sec, cue_bonus(latest, false)));
+            }
+        }
+    }
+    if out.is_empty() && dur_a_sec > 20.0 {
+        // Fallback fade-out END cue near track tail (`start_a = end_a - dur_sec`).
+        out.push(((dur_a_sec - 4.0).max(12.0), 0.3));
+    }
+    out
+}
+
+fn collect_in_cues(meta: &TrackMixMetadata, dur_b_sec: f64) -> Vec<(f64, f64)> {
+    let mut inc = Vec::new();
+    if let Some(ref cues) = meta.cuepoints {
+        let best_in_sec = cues
+            .best_fade_in_cuepoint
+            .as_ref()
+            .map(|c| c.position_ms.max(0) as f64 / 1000.0);
+
+        if let Some(best) = cues.best_fade_in_cuepoint.as_ref() {
+            let sec = best.position_ms.max(0) as f64 / 1000.0;
+            if dur_b_sec <= 0.0 || sec <= dur_b_sec * 0.50 {
+                inc.push((sec, cue_bonus(best, true)));
+            }
+        }
+
+        // Restrict secondary `fade_in_cuepoints` to the intro region so Auto DJ does not
+        // skip halfway into Track B just to dodge vocals in the intro.
+        let max_in_sec = if dur_b_sec > 0.0 {
+            let mut ceil = (dur_b_sec * 0.30).min(60.0);
+            if let Some(best_sec) = best_in_sec {
+                if best_sec > ceil {
+                    ceil = (best_sec + 16.0).min(dur_b_sec * 0.45);
+                }
+            }
+            ceil
+        } else if let Some(best_sec) = best_in_sec {
+            (best_sec + 16.0).clamp(45.0, 75.0)
+        } else {
+            60.0
+        };
+
+        for c in &cues.fade_in_cuepoints {
+            let sec = c.position_ms.max(0) as f64 / 1000.0;
+            if sec > max_in_sec {
+                continue;
+            }
+            if inc.iter().all(|&(t, _)| (t - sec).abs() > 0.5) {
+                inc.push((sec, cue_bonus(c, false)));
+            }
+        }
+    }
+    if inc.is_empty() {
+        inc.push((0.0, 0.3));
+    }
+    inc
+}
+
+fn cue_bonus(c: &Cuepoint, is_best: bool) -> f64 {
+    let mut s = c.confidence.clamp(0.0, 1.0) * 0.5;
+    if is_best {
+        s += 0.65;
+    }
+    if c.origin.enum_value_or_default() == Origin::HUMAN {
+        s += 0.25;
+    }
+    s
+}
+
+/// Synthesize an Auto DJ transition from track analysis metadata (`BEATS`, `CUEPOINTS`,
+/// `VOCAL_ACTIVITY`, `AUDIO_ATTRIBUTES_V2`, `MIXABILITY`).
+pub fn synthesize_auto_transition(
+    meta_a: &TrackMixMetadata,
+    meta_b: &TrackMixMetadata,
+    config: &MixConfig,
+) -> Option<TransitionSpec> {
+    if meta_a.mixable == Some(false) || meta_b.mixable == Some(false) {
+        return None;
+    }
+
+    let dur_a_sec = effective_duration_sec(meta_a);
+    let dur_b_sec = effective_duration_sec(meta_b);
+    if (dur_a_sec > 0.0 && dur_a_sec < 12.0) || (dur_b_sec > 0.0 && dur_b_sec < 12.0) {
+        return None;
+    }
+
+    let bpm_a = effective_bpm(meta_a);
+    let bpm_b = effective_bpm(meta_b);
+    let beatmatchable_genre = meta_a.beatmatchability.unwrap_or(1.0) >= 0.25
+        && meta_b.beatmatchability.unwrap_or(1.0) >= 0.25;
+
+    let beatmatch_bpm = match (bpm_a, bpm_b) {
+        (Some(ba), Some(bb)) if beatmatchable_genre => {
+            let folded_b = fold_bpm_octave(ba, bb);
+            let ratio = (folded_b / ba).max(ba / folded_b);
+            let stretch_allowed =
+                config.stretch_mode != TimeStretchMode::Off || (ba - folded_b).abs() <= 0.05;
+            if stretch_allowed && ratio <= config.max_bpm_ratio.max(1.0) {
+                Some((ba, bb, folded_b))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    let key_tier =
+        camelot_compatibility_tier(meta_a.camelot_key.as_deref(), meta_b.camelot_key.as_deref());
+
+    let out_cues = collect_out_cues(meta_a, dur_a_sec);
+    let in_cues = collect_in_cues(meta_b, dur_b_sec);
+    if out_cues.is_empty() || in_cues.is_empty() {
+        return None;
+    }
+
+    let min_start_a_sec = if dur_a_sec >= 45.0 {
+        let best_in_a = meta_a
+            .cuepoints
+            .as_ref()
+            .and_then(|c| c.best_fade_in_cuepoint.as_ref())
+            .map(|c| c.position_ms.max(0) as f64 / 1000.0)
+            .unwrap_or(0.0);
+        (best_in_a + 16.0).min(dur_a_sec * 0.50).max(4.0)
+    } else {
+        4.0
+    };
+
+    if let Some((ba, bb, folded_b)) = beatmatch_bpm {
+        let beats_per_bar = meta_a
+            .beats
+            .as_ref()
+            .map(|g| g.beats_per_bar)
+            .filter(|&b| b == 3 || b == 4)
+            .unwrap_or(4);
+        let avg_bpm = 0.5 * (ba + folded_b);
+        let sec_per_bar = f64::from(beats_per_bar) * 60.0 / avg_bpm;
+
+        // Harmonic clash prefers tighter overlap (4 bars); harmonic matches prefer 8-bar DJ blends.
+        let bar_candidates: &[u32] = if key_tier >= 3 { &[4, 8] } else { &[8, 4, 16] };
+
+        let mut best: Option<(f64, f64, f64, u32)> = None;
+        for &(raw_end_a, score_a) in &out_cues {
+            let end_a = if dur_a_sec > 0.0 {
+                raw_end_a.min(dur_a_sec)
+            } else {
+                raw_end_a
+            };
+            for &(raw_b, score_b) in &in_cues {
+                let start_b = meta_b
+                    .beats
+                    .as_ref()
+                    .map(|g| snap_to_downbeat(g, raw_b, 1.5))
+                    .unwrap_or(raw_b);
+                for &bars in bar_candidates {
+                    let dur_sec = f64::from(bars) * sec_per_bar;
+                    if dur_sec > MAX_OVERLAP_SEC {
+                        continue;
+                    }
+                    // Spotify `fade_out_cuepoint` marks the END of Track A's fade-out;
+                    // back-compute `start_a` in Track A's native tempo clock before snapping.
+                    let dur_a_native = f64::from(bars * beats_per_bar) * 60.0 / ba;
+                    let raw_start_a = end_a - dur_a_native;
+                    if raw_start_a < min_start_a_sec {
+                        continue;
+                    }
+                    let start_a = meta_a
+                        .beats
+                        .as_ref()
+                        .map(|g| snap_to_downbeat(g, raw_start_a, 1.5))
+                        .unwrap_or(raw_start_a);
+                    if start_a < min_start_a_sec {
+                        continue;
+                    }
+                    if dur_a_sec > 0.0 && start_a + dur_a_native > dur_a_sec + 0.5 {
+                        continue;
+                    }
+                    if dur_b_sec > 0.0 && start_b + dur_sec > dur_b_sec * 0.6 {
+                        continue;
+                    }
+
+                    let clash = vocal_clash_score(
+                        meta_a.vocal_activity.as_ref(),
+                        meta_b.vocal_activity.as_ref(),
+                        start_a,
+                        start_b,
+                        dur_sec,
+                    );
+                    let bar_pref = match (bars, key_tier >= 3) {
+                        (8, false) => 0.30,
+                        (4, true) => 0.30,
+                        (4, false) => 0.15,
+                        (16, false) => 0.10,
+                        _ => 0.0,
+                    };
+                    let out_pos_bonus = if dur_a_sec > 0.0 {
+                        (end_a / dur_a_sec).clamp(0.0, 1.0) * 0.35
+                    } else {
+                        0.0
+                    };
+                    let in_pos_penalty = if dur_b_sec > 0.0 {
+                        (start_b / dur_b_sec).clamp(0.0, 1.0) * 0.25
+                    } else {
+                        0.0
+                    };
+                    let total_score =
+                        score_a + score_b + bar_pref + out_pos_bonus - in_pos_penalty - clash * 1.1;
+                    if best.is_none_or(|(bs, _, _, _)| total_score > bs) {
+                        best = Some((total_score, start_a, start_b, bars));
+                    }
+                }
+            }
+        }
+
+        if let Some((_, start_a, start_b, bars)) = best {
+            let preset = if key_tier >= 3 {
+                BuiltinPreset::BassSwapHpFilterIn
+            } else {
+                BuiltinPreset::BassSwap
+            };
+            let (out_curves, in_curves) = curves_for_builtin_preset(preset);
+            let dur_sec = f64::from(bars) * sec_per_bar;
+            return Some(TransitionSpec {
+                start_a_frame: sec_to_frames(start_a),
+                start_b_frame: sec_to_frames(start_b),
+                duration_frames: sec_to_frames(dur_sec),
+                duration_beats: Some(f64::from(bars) * f64::from(beats_per_bar)),
+                handoff_fraction: preset.handoff_fraction(),
+                tempo: Some(TempoPlan {
+                    bpm_a: ba,
+                    bpm_b: bb,
+                    beatmatched: true,
+                    max_bpm_ratio: config.max_bpm_ratio,
+                    beats_a: meta_a.beats.clone(),
+                    beats_b: meta_b.beats.clone(),
+                    stretch_mode: config.stretch_mode,
+                }),
+                out_curves,
+                in_curves,
+                eq_topology: config.eq_topology,
+            });
+        }
+    }
+
+    // Non-beatmatched fallback (e.g. BPM ratio > max_bpm_ratio): smooth equal-power fade
+    // ending at Track A's `fade_out_cuepoint`.
+    let raw_end_a = out_cues[0].0;
+    let end_a = if dur_a_sec > 0.0 {
+        raw_end_a.min(dur_a_sec)
+    } else {
+        raw_end_a
+    };
+    let fade_ms = DEFAULT_FALLBACK_FADE_MS.clamp(2_000, 6_000);
+    let fade_sec = fade_ms as f64 / 1000.0;
+    if end_a <= fade_sec + 1.0 {
+        return None;
+    }
+    let start_a = end_a - fade_sec;
+    let mut start_b = in_cues[0].0;
+    if dur_b_sec > 0.0 && start_b + fade_sec > dur_b_sec {
+        start_b = 0.0;
+        if fade_sec >= dur_b_sec {
+            return None;
+        }
+    }
+
+    let preset = BuiltinPreset::SimpleFade;
+    let (out_curves, in_curves) = curves_for_builtin_preset(preset);
+    Some(TransitionSpec {
+        start_a_frame: sec_to_frames(start_a),
+        start_b_frame: sec_to_frames(start_b),
+        duration_frames: ms_to_frames(fade_ms),
+        duration_beats: None,
+        handoff_fraction: preset.handoff_fraction(),
+        tempo: None,
+        out_curves,
+        in_curves,
+        eq_topology: config.eq_topology,
+    })
+}
+
+#[derive(Default)]
+struct ResolverCache {
+    tracks: HashMap<String, TrackMixMetadata>,
+    track_order: VecDeque<String>,
+    /// Cached `MIX_STATE.is_mixed` per playlist URI.
+    playlist_mixed: HashMap<String, bool>,
+    playlist_order: VecDeque<String>,
+    /// Cached per-playlist user-made recipes (`Some` once `playlist4` has been queried).
+    playlist_recipes: HashMap<String, Option<Vec<Transition>>>,
+}
+
+impl ResolverCache {
+    fn insert_track(&mut self, uri: String, meta: TrackMixMetadata) {
+        if !self.tracks.contains_key(&uri) {
+            if self.track_order.len() >= MAX_CACHED_TRACKS {
+                if let Some(evict) = self.track_order.pop_front() {
+                    self.tracks.remove(&evict);
+                }
+            }
+            self.track_order.push_back(uri.clone());
+        }
+        self.tracks.insert(uri, meta);
+    }
+
+    fn insert_playlist(&mut self, uri: String, is_mixed: bool, recipes: Option<Vec<Transition>>) {
+        if !self.playlist_mixed.contains_key(&uri) {
+            if self.playlist_order.len() >= MAX_CACHED_CONTEXTS {
+                if let Some(evict) = self.playlist_order.pop_front() {
+                    self.playlist_mixed.remove(&evict);
+                    self.playlist_recipes.remove(&evict);
+                }
+            }
+            self.playlist_order.push_back(uri.clone());
+        }
+        self.playlist_mixed.insert(uri.clone(), is_mixed);
+        self.playlist_recipes.insert(uri, recipes);
+    }
+
+    fn invalidate_playlist(&mut self, uri: &str) {
+        self.playlist_mixed.remove(uri);
+        self.playlist_recipes.remove(uri);
+        self.playlist_order.retain(|u| u != uri);
+    }
+}
+
+/// Async transition resolver owned by `SpircTask` with bounded metadata caching.
+#[derive(Clone)]
+pub struct TransitionResolver {
+    config: MixConfig,
+    cache: Arc<Mutex<ResolverCache>>,
+}
+
+impl TransitionResolver {
+    /// Construct a new resolver with the given [`MixConfig`].
+    pub fn new(config: MixConfig) -> Self {
+        Self {
+            config,
+            cache: Arc::new(Mutex::new(ResolverCache::default())),
+        }
+    }
+
+    /// Return the active [`MixConfig`].
+    pub fn config(&self) -> &MixConfig {
+        &self.config
+    }
+
+    fn lock_cache(&self) -> std::sync::MutexGuard<'_, ResolverCache> {
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Drop cached playlist mix state and user-made recipes after a live playlist modification.
+    pub fn invalidate_playlist(&self, playlist_uri: &str) {
+        self.lock_cache().invalidate_playlist(playlist_uri);
+    }
+
+    /// Resolve a [`TransitionSpec`] for `(current -> next)` in the background.
+    pub async fn resolve(
+        &self,
+        session: &Session,
+        req: TransitionResolveRequest,
+    ) -> TransitionResolveResult {
+        let mut result = TransitionResolveResult {
+            generation: req.generation,
+            current_track_id: req.current_track_id.clone(),
+            next_track_id: req.next_track_id.clone(),
+            spec: None,
+        };
+
+        if self.config.mode == MixMode::Off {
+            return result;
+        }
+
+        let uri_a = req.current_track_id.to_uri();
+        let uri_b = req.next_track_id.to_uri();
+
+        // 1. Determine whether Mix is active for this context (and fetch playlist recipes if playlist).
+        let (is_mixed, playlist_recipes) = self.check_context_mixed(session, &req).await;
+        if !is_mixed {
+            return result;
+        }
+
+        // 2. Fetch / read cached per-track mix analysis metadata for Track A and Track B.
+        let (mut meta_a, mut meta_b) = self
+            .fetch_track_pair_metadata(session, &uri_a, &uri_b)
+            .await;
+        if req.current_duration_ms > 0 {
+            meta_a.duration_ms = req.current_duration_ms;
+        }
+        if req.next_duration_ms > 0 {
+            meta_b.duration_ms = req.next_duration_ms;
+        }
+
+        // 3. Priority 1: explicit user-made `transition_recipe` from track metadata or playlist4.
+        // Try all decoded candidates so a stale/mismatched recipe on Track A cannot shadow a valid
+        // recipe on Track B or in `playlist4`.
+        let track_candidates =
+            collect_track_metadata_recipes(&req.current_metadata, &req.next_metadata);
+        let ctx_a = TrackTransitionContext {
+            track_uri: &uri_a,
+            row_uid: &req.current_row_uid,
+            meta: &meta_a,
+        };
+        let ctx_b = TrackTransitionContext {
+            track_uri: &uri_b,
+            row_uid: &req.next_row_uid,
+            meta: &meta_b,
+        };
+        for proto in track_candidates
+            .iter()
+            .chain(playlist_recipes.iter().filter(|tr| {
+                tr.overlap
+                    .as_ref()
+                    .is_some_and(|ov| !ov.track_a_uri.is_empty() || !ov.track_a_row_id.is_empty())
+            }))
+        {
+            if let Some(spec) = transition_proto_to_spec(proto, ctx_a, ctx_b, &self.config) {
+                debug!("Resolved user-made transition recipe for <{uri_a}> -> <{uri_b}>");
+                result.spec = Some(spec);
+                return result;
+            }
+        }
+
+        // 4. Priority 2: pre-computed `audio.fade_*` JSON curves & timing transferred from Connect.
+        if let Some(spec) = transition_from_fade_metadata(
+            TrackTransitionContext {
+                track_uri: &uri_a,
+                row_uid: &req.current_row_uid,
+                meta: &meta_a,
+            },
+            &req.current_metadata,
+            TrackTransitionContext {
+                track_uri: &uri_b,
+                row_uid: &req.next_row_uid,
+                meta: &meta_b,
+            },
+            &req.next_metadata,
+            &self.config,
+        ) {
+            debug!(
+                "Resolved transferred audio.fade_* transition for <{uri_a}> -> <{uri_b}> (beatmatched={}, start_a_frame={}, start_b_frame={}, dur_frames={})",
+                spec.tempo.as_ref().is_some_and(|t| t.beatmatched),
+                spec.start_a_frame,
+                spec.start_b_frame,
+                spec.duration_frames
+            );
+            result.spec = Some(spec);
+            return result;
+        }
+
+        // 5. Priority 3: client-side Auto DJ synthesizer from Spotify track analysis extensions.
+        if let Some(spec) = synthesize_auto_transition(&meta_a, &meta_b, &self.config) {
+            debug!(
+                "Synthesized Auto transition for <{uri_a}> -> <{uri_b}> (beatmatched={}, start_a_frame={}, start_b_frame={}, dur_frames={})",
+                spec.tempo.as_ref().is_some_and(|t| t.beatmatched),
+                spec.start_a_frame,
+                spec.start_b_frame,
+                spec.duration_frames
+            );
+            result.spec = Some(spec);
+        }
+
+        result
+    }
+
+    async fn check_context_mixed(
+        &self,
+        session: &Session,
+        req: &TransitionResolveRequest,
+    ) -> (bool, Vec<Transition>) {
+        if self.config.mode != MixMode::ForceAuto
+            && req.context_mix_signal == ContextMixSignal::Disabled
+        {
+            return (false, Vec::new());
+        }
+
+        let explicit_enabled = req.context_mix_signal == ContextMixSignal::Enabled;
+        let is_playlist = req.context_uri.starts_with("spotify:playlist:");
+        if !is_playlist {
+            let active = self.config.mode == MixMode::ForceAuto || explicit_enabled;
+            return (active, Vec::new());
+        }
+
+        {
+            let guard = self.lock_cache();
+            if let Some(&cached_mixed) = guard.playlist_mixed.get(&req.context_uri) {
+                let active =
+                    self.config.mode == MixMode::ForceAuto || explicit_enabled || cached_mixed;
+                let cached_recipes = guard
+                    .playlist_recipes
+                    .get(&req.context_uri)
+                    .and_then(|r| r.as_ref());
+                // Only short-circuit from cache if inactive, OR if playlist4 recipes were already fetched.
+                if !active {
+                    return (false, Vec::new());
+                }
+                if let Some(recipes) = cached_recipes {
+                    return (true, recipes.clone());
+                }
+            }
+        }
+
+        // Query MIX_STATE on the playlist URI via extended-metadata.
+        let mut is_mixed = explicit_enabled;
+        if let Ok(entries) = session
+            .spclient()
+            .get_extended_metadata_entries([(
+                req.context_uri.as_str(),
+                [ExtensionKind::MIX_STATE],
+            )])
+            .await
+        {
+            for entry in entries {
+                if entry.kind == ExtensionKind::MIX_STATE
+                    && entry.provider_error_status.is_none()
+                    && matches!(entry.status_code, None | Some(0) | Some(200))
+                {
+                    if let Some(data) = entry.data.as_deref() {
+                        if let Ok(ms) = MixState::parse_from_bytes(data) {
+                            is_mixed |= ms.is_mixed;
+                        }
+                    }
+                }
+            }
+        }
+
+        // If mixed (or ForceAuto), inspect playlist4 attributes for any user-made transition recipes.
+        let fetched_recipes = if is_mixed || self.config.mode == MixMode::ForceAuto {
+            let mut recipes = Vec::new();
+            if let Ok(pl_uri) = SpotifyUri::from_uri(&req.context_uri) {
+                if let Ok(pl_id) = SpotifyId::try_from(&pl_uri) {
+                    if let Ok(raw) = session.spclient().get_playlist(&pl_id).await {
+                        if let Ok(pl) = SelectedListContent::parse_from_bytes(&raw) {
+                            extract_playlist_recipes(&pl, &mut is_mixed, &mut recipes);
+                        }
+                    }
+                }
+            }
+            Some(recipes)
+        } else {
+            None
+        };
+
+        self.lock_cache().insert_playlist(
+            req.context_uri.clone(),
+            is_mixed,
+            fetched_recipes.clone(),
+        );
+
+        let active = self.config.mode == MixMode::ForceAuto || is_mixed;
+        (active, fetched_recipes.unwrap_or_default())
+    }
+
+    async fn fetch_track_pair_metadata(
+        &self,
+        session: &Session,
+        uri_a: &str,
+        uri_b: &str,
+    ) -> (TrackMixMetadata, TrackMixMetadata) {
+        let (cached_a, cached_b) = {
+            let guard = self.lock_cache();
+            (
+                guard.tracks.get(uri_a).cloned(),
+                guard.tracks.get(uri_b).cloned(),
+            )
+        };
+
+        const TRACK_KINDS: &[ExtensionKind] = &[
+            ExtensionKind::AUDIO_ATTRIBUTES_V2,
+            ExtensionKind::BEATS,
+            ExtensionKind::CUEPOINTS,
+            ExtensionKind::VOCAL_ACTIVITY,
+            ExtensionKind::MIXABILITY,
+            ExtensionKind::AUTOMIX_MODE,
+        ];
+
+        let mut to_fetch: Vec<(&str, &[ExtensionKind])> = Vec::new();
+        let mut requested_uris: Vec<&str> = Vec::new();
+        if cached_a.is_none() {
+            to_fetch.push((uri_a, TRACK_KINDS));
+            requested_uris.push(uri_a);
+        }
+        if cached_b.is_none() && uri_b != uri_a {
+            to_fetch.push((uri_b, TRACK_KINDS));
+            requested_uris.push(uri_b);
+        }
+
+        if !to_fetch.is_empty() {
+            match session
+                .spclient()
+                .get_extended_metadata_entries(to_fetch)
+                .await
+            {
+                Ok(entries) => {
+                    let mut parsed: HashMap<String, TrackMixMetadata> = HashMap::new();
+                    let mut cacheable: HashMap<String, bool> = HashMap::new();
+                    for u in requested_uris {
+                        parsed.insert(u.to_string(), TrackMixMetadata::default());
+                        cacheable.insert(u.to_string(), false);
+                    }
+                    for entry in entries {
+                        let status = entry.status_code;
+                        // Treat HTTP 200/204/404 (or unset/0) without provider error as definitive;
+                        // skip caching on transient 429/5xx per-entry errors so retries can succeed later.
+                        if entry.provider_error_status.is_none()
+                            && matches!(status, None | Some(0) | Some(200) | Some(204) | Some(404))
+                        {
+                            cacheable.insert(entry.entity_uri.clone(), true);
+                        }
+                        if entry.provider_error_status.is_none()
+                            && matches!(status, None | Some(0) | Some(200))
+                        {
+                            if let Some(data) = entry.data.as_deref() {
+                                let meta = parsed.entry(entry.entity_uri.clone()).or_default();
+                                apply_extension_to_track_meta(meta, entry.kind, data);
+                            }
+                        }
+                    }
+                    let mut guard = self.lock_cache();
+                    for (u, m) in parsed {
+                        if cacheable.get(&u).copied().unwrap_or(false) {
+                            guard.insert_track(u, m);
+                        }
+                    }
+                }
+                Err(e) => {
+                    debug!("Failed to fetch extended metadata for mix transition: {e}");
+                }
+            }
+        }
+
+        let guard = self.lock_cache();
+        (
+            guard.tracks.get(uri_a).cloned().unwrap_or_default(),
+            guard.tracks.get(uri_b).cloned().unwrap_or_default(),
+        )
+    }
+}
+
+fn apply_extension_to_track_meta(meta: &mut TrackMixMetadata, kind: ExtensionKind, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    match kind {
+        ExtensionKind::AUDIO_ATTRIBUTES_V2 => {
+            if let Ok(aa) = AudioAttributes::parse_from_bytes(bytes) {
+                if aa.bpm > 20.0 {
+                    meta.bpm = Some(aa.bpm);
+                }
+                if let Some(k) = aa.key.as_ref() {
+                    if let Some(c) = k.camelot_key.as_ref() {
+                        if !c.value.is_empty() {
+                            meta.camelot_key = Some(c.value.clone());
+                        }
+                    }
+                }
+            }
+        }
+        ExtensionKind::BEATS => {
+            if let Ok(b) = Beats::parse_from_bytes(bytes) {
+                let beats: Vec<BeatMarker> = b
+                    .beats
+                    .iter()
+                    .map(|m| BeatMarker {
+                        time_sec: f64::from(m.time),
+                        duration_sec: f64::from(m.duration),
+                        beat_in_bar: m.value,
+                        beat_confidence: m.beat_confidence,
+                        downbeat_confidence: m.downbeat_confidence,
+                    })
+                    .collect();
+                if !beats.is_empty() {
+                    meta.beats = Some(BeatGrid {
+                        beats_per_bar: b.beats_per_bar.max(1),
+                        beats,
+                    });
+                }
+                if !b.beats_hash.is_empty() {
+                    meta.beats_hash = Some(b.beats_hash);
+                }
+            }
+        }
+        ExtensionKind::CUEPOINTS => {
+            if let Ok(c) = Cuepoints::parse_from_bytes(bytes) {
+                meta.cuepoints = Some(c);
+            }
+        }
+        ExtensionKind::VOCAL_ACTIVITY => {
+            if let Ok(v) = VocalActivity::parse_from_bytes(bytes) {
+                meta.vocal_activity = Some(v);
+            }
+        }
+        ExtensionKind::MIXABILITY => {
+            if let Ok(m) = Mixability::parse_from_bytes(bytes) {
+                meta.mixable = Some(m.mixable);
+                meta.beatmatchability = Some(m.genre_based_beatmatchability);
+            }
+        }
+        ExtensionKind::AUTOMIX_MODE => {
+            if let Ok(m) = AutomixMode::parse_from_bytes(bytes) {
+                meta.automix_style = Some(m.style.enum_value_or_default());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_track_metadata_recipes(
+    meta_a: &HashMap<String, String>,
+    meta_b: &HashMap<String, String>,
+) -> Vec<Transition> {
+    let mut out = Vec::new();
+    for map in [meta_a, meta_b] {
+        for &key in RECIPE_METADATA_KEYS {
+            if let Some(val) = map.get(key) {
+                if let Some(tr) = decode_transition_recipe(val) {
+                    out.push(tr);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_playlist_recipes(
+    pl: &SelectedListContent,
+    is_mixed: &mut bool,
+    recipes: &mut Vec<Transition>,
+) {
+    if let Some(attrs) = pl.attributes.as_ref() {
+        for fa in &attrs.format_attributes {
+            let key = fa.key.as_deref().unwrap_or_default();
+            let val = fa.value.as_deref().unwrap_or_default();
+            if (key.contains("mix") || key.contains("automix"))
+                && (val.eq_ignore_ascii_case("true")
+                    || val.eq_ignore_ascii_case("mixed")
+                    || val == "1")
+            {
+                *is_mixed = true;
+            }
+            if key.contains("transition") {
+                if let Some(tr) = decode_transition_recipe(val) {
+                    *is_mixed = true;
+                    recipes.push(tr);
+                }
+            }
+        }
+    }
+
+    if let Some(contents) = pl.contents.as_ref() {
+        for item in &contents.items {
+            if let Some(attrs) = item.attributes.as_ref() {
+                for fa in &attrs.format_attributes {
+                    let key = fa.key.as_deref().unwrap_or_default();
+                    let val = fa.value.as_deref().unwrap_or_default();
+                    if key.contains("transition") {
+                        if let Some(tr) = decode_transition_recipe(val) {
+                            *is_mixed = true;
+                            recipes.push(tr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::transition::{Overlap, Preset};
+    use protobuf::MessageField;
+
+    fn regular_beat_grid(bpm: f64, duration_sec: f64) -> BeatGrid {
+        let dt = 60.0 / bpm;
+        let count = (duration_sec / dt) as usize;
+        let beats = (0..count)
+            .map(|i| BeatMarker {
+                time_sec: i as f64 * dt,
+                duration_sec: dt,
+                beat_in_bar: (i as u32 % 4) + 1,
+                beat_confidence: 0.95,
+                downbeat_confidence: if i % 4 == 0 { 0.95 } else { 0.1 },
+            })
+            .collect();
+        BeatGrid {
+            beats_per_bar: 4,
+            beats,
+        }
+    }
+
+    #[test]
+    fn camelot_wheel_handles_exact_adjacent_relative_and_wraparound() {
+        assert_eq!(camelot_compatibility_tier(Some("2B"), Some("2B")), 0);
+        assert_eq!(camelot_compatibility_tier(Some("2B"), Some("3B")), 1);
+        assert_eq!(camelot_compatibility_tier(Some("2B"), Some("2A")), 1);
+        assert_eq!(camelot_compatibility_tier(Some("12A"), Some("1A")), 1);
+        assert_eq!(camelot_compatibility_tier(Some("3A"), Some("9B")), 3);
+    }
+
+    #[test]
+    fn user_transition_recipe_decodes_and_rejects_mismatched_playlist_rows() {
+        let proto = Transition {
+            overlap: MessageField::some(Overlap {
+                track_a_uri: "spotify:track:aaa".to_string(),
+                track_b_uri: "spotify:track:bbb".to_string(),
+                track_a_row_id: "row-1".to_string(),
+                track_b_row_id: "row-2".to_string(),
+                start_a_ms: 170_000,
+                start_b_ms: 8_000,
+                duration_ms: 13_000,
+                duration_bars: Some(8),
+                is_beatmatched: true,
+                bpm_a: 145.0,
+                bpm_b: 150.0,
+                ..Default::default()
+            }),
+            preset: MessageField::some(Preset {
+                id: 3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let encoded = BASE64.encode(&proto.write_to_bytes().unwrap());
+        let decoded = decode_transition_recipe(&encoded).expect("valid recipe must decode");
+
+        let cfg = MixConfig::default();
+        let meta = TrackMixMetadata::default();
+
+        // Matching pair & rows succeeds.
+        let spec = transition_proto_to_spec(
+            &decoded,
+            TrackTransitionContext {
+                track_uri: "spotify:track:aaa",
+                row_uid: "row-1",
+                meta: &meta,
+            },
+            TrackTransitionContext {
+                track_uri: "spotify:track:bbb",
+                row_uid: "row-2",
+                meta: &meta,
+            },
+            &cfg,
+        )
+        .expect("matching pair must produce spec");
+        assert_eq!(spec.start_a_frame, ms_to_frames(170_000));
+        assert_eq!(spec.start_b_frame, ms_to_frames(8_000));
+        assert_eq!(spec.duration_beats, Some(32.0));
+        assert!(spec.tempo.as_ref().unwrap().beatmatched);
+
+        // Reordered playlist (row-2 moved elsewhere) must reject stale recipe.
+        assert!(
+            transition_proto_to_spec(
+                &decoded,
+                TrackTransitionContext {
+                    track_uri: "spotify:track:aaa",
+                    row_uid: "row-1",
+                    meta: &meta,
+                },
+                TrackTransitionContext {
+                    track_uri: "spotify:track:bbb",
+                    row_uid: "row-99",
+                    meta: &meta,
+                },
+                &cfg,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn auto_synthesizer_handles_electronic_rising_archetypes() {
+        let cfg = MixConfig::default();
+
+        // 1. 145 bpm 2B -> 150 bpm 2B (same key, within +/-8%): 8-bar beatmatched BassSwap snapped to downbeat.
+        let meta_145 = TrackMixMetadata {
+            duration_ms: 201_000,
+            bpm: Some(145.0),
+            camelot_key: Some("2B".to_string()),
+            beats: Some(regular_beat_grid(145.0, 201.0)),
+            cuepoints: Some(Cuepoints {
+                best_fade_out_cuepoint: MessageField::some(Cuepoint {
+                    position_ms: 175_000,
+                    tempo_bpm: 145.0,
+                    confidence: 0.9,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            mixable: Some(true),
+            beatmatchability: Some(0.95),
+            ..Default::default()
+        };
+        let meta_150 = TrackMixMetadata {
+            duration_ms: 256_000,
+            bpm: Some(150.0),
+            camelot_key: Some("2B".to_string()),
+            beats: Some(regular_beat_grid(150.0, 256.0)),
+            cuepoints: Some(Cuepoints {
+                best_fade_in_cuepoint: MessageField::some(Cuepoint {
+                    position_ms: 16_000,
+                    tempo_bpm: 150.0,
+                    confidence: 0.9,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            mixable: Some(true),
+            beatmatchability: Some(0.95),
+            ..Default::default()
+        };
+        let spec_match = synthesize_auto_transition(&meta_145, &meta_150, &cfg).unwrap();
+        assert!(spec_match.tempo.as_ref().unwrap().beatmatched);
+        assert_eq!(spec_match.duration_beats, Some(32.0));
+        assert!(spec_match.out_curves.eq_low.is_some());
+        assert!(spec_match.in_curves.filter_cutoff.is_none());
+
+        // 2. 155 bpm 3A -> 153 bpm 9B (clashing tritone key): tighter 4-bar beatmatched filter transition.
+        let mut meta_155 = meta_145.clone();
+        meta_155.bpm = Some(155.0);
+        meta_155.camelot_key = Some("3A".to_string());
+        meta_155.beats = Some(regular_beat_grid(155.0, 201.0));
+        let mut meta_153 = meta_150.clone();
+        meta_153.bpm = Some(153.0);
+        meta_153.camelot_key = Some("9B".to_string());
+        meta_153.beats = Some(regular_beat_grid(153.0, 256.0));
+        let spec_clash = synthesize_auto_transition(&meta_155, &meta_153, &cfg).unwrap();
+        assert!(spec_clash.tempo.as_ref().unwrap().beatmatched);
+        assert_eq!(spec_clash.duration_beats, Some(16.0));
+        assert!(spec_clash.in_curves.filter_cutoff.is_some());
+
+        // 3. 153 bpm 9B -> 125 bpm 1A (BPM ratio 1.22 > 1.08): non-beatmatched equal-power fade.
+        let mut meta_125 = meta_150.clone();
+        meta_125.bpm = Some(125.0);
+        meta_125.camelot_key = Some("1A".to_string());
+        meta_125.beats = Some(regular_beat_grid(125.0, 256.0));
+        let spec_non_bm = synthesize_auto_transition(&meta_153, &meta_125, &cfg).unwrap();
+        assert!(spec_non_bm.tempo.is_none());
+        assert!(spec_non_bm.duration_beats.is_none());
+    }
+
+    #[test]
+    fn fade_out_cuepoint_near_track_end_aligns_as_overlap_end() {
+        let cfg = MixConfig::default();
+        // Matches real Spotify `CUEPOINTS` where `best_fade_out_cuepoint` sits ~1.6 s before EOF.
+        let meta_a = TrackMixMetadata {
+            duration_ms: 201_000,
+            bpm: Some(145.0),
+            camelot_key: Some("2B".to_string()),
+            beats: Some(regular_beat_grid(145.0, 201.0)),
+            cuepoints: Some(Cuepoints {
+                best_fade_out_cuepoint: MessageField::some(Cuepoint {
+                    position_ms: 199_421,
+                    tempo_bpm: 145.0,
+                    confidence: 0.9,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            mixable: Some(true),
+            beatmatchability: Some(0.95),
+            ..Default::default()
+        };
+        let meta_b = TrackMixMetadata {
+            duration_ms: 256_000,
+            bpm: Some(150.0),
+            camelot_key: Some("2B".to_string()),
+            beats: Some(regular_beat_grid(150.0, 256.0)),
+            cuepoints: Some(Cuepoints {
+                best_fade_in_cuepoint: MessageField::some(Cuepoint {
+                    position_ms: 12_800,
+                    tempo_bpm: 150.0,
+                    confidence: 0.9,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            mixable: Some(true),
+            beatmatchability: Some(0.95),
+            ..Default::default()
+        };
+
+        let spec = synthesize_auto_transition(&meta_a, &meta_b, &cfg)
+            .expect("end-aligned fade_out_cuepoint near EOF must still synthesize");
+        let start_a_sec = spec.start_a_frame as f64 / f64::from(SAMPLE_RATE);
+        let dur_sec = spec.duration_frames as f64 / f64::from(SAMPLE_RATE);
+        // 8 bars at 145 BPM is ~13.24 s, so start_a must land ~186 s (ending near 199.4 s).
+        assert!(
+            start_a_sec > 180.0 && start_a_sec < 192.0,
+            "unexpected start_a_sec={start_a_sec}"
+        );
+        assert!(
+            start_a_sec + dur_sec <= 201.5,
+            "transition overflows track A EOF: end={}",
+            start_a_sec + dur_sec
+        );
+
+        // Non-beatmatched fallback must also back-compute `start_a = end_a - fade_sec`.
+        let mut meta_slow = meta_b;
+        meta_slow.bpm = Some(110.0);
+        meta_slow.beats = Some(regular_beat_grid(110.0, 256.0));
+        let spec_fb = synthesize_auto_transition(&meta_a, &meta_slow, &cfg)
+            .expect("non-beatmatched fallback must align end at best_fade_out_cuepoint");
+        let fb_start_sec = spec_fb.start_a_frame as f64 / f64::from(SAMPLE_RATE);
+        let fb_dur_sec = spec_fb.duration_frames as f64 / f64::from(SAMPLE_RATE);
+        assert!((fb_start_sec + fb_dur_sec - 199.421).abs() < 0.05);
+    }
+
+    #[test]
+    fn transferred_audio_fade_json_parses_cubic_bezier_and_validates_pair() {
+        use crate::playback::mix::SpecialRole;
+        use crate::playback::mix::curve::{apply_semantics, eval_curves};
+
+        let cfg = MixConfig::default();
+        let meta_a = TrackMixMetadata {
+            duration_ms: 201_000,
+            bpm: Some(145.0),
+            beats: Some(regular_beat_grid(145.0, 201.0)),
+            beatmatchability: Some(0.95),
+            ..Default::default()
+        };
+        let meta_b = TrackMixMetadata {
+            duration_ms: 256_000,
+            bpm: Some(150.0),
+            beats: Some(regular_beat_grid(150.0, 256.0)),
+            beatmatchability: Some(0.95),
+            ..Default::default()
+        };
+
+        let mut map_a = HashMap::new();
+        map_a.insert(
+            "audio.fade_out_start_time".to_string(),
+            "170444".to_string(),
+        );
+        map_a.insert("audio.fade_out_duration".to_string(), "26483".to_string());
+        map_a.insert(
+            "audio.fade_out_curves".to_string(),
+            r#"[{"start_point":0,"end_point":0.5,"fade_curve":[{"x":0,"y":1},{"x":1,"y":1}]},{"start_point":0.5,"end_point":1,"fade_curve":[{"x":0,"y":1},{"x":1,"y":0}]}]"#.to_string(),
+        );
+        map_a.insert(
+            "audio.fade_out_eq_low_gain_curves".to_string(),
+            r#"[{"start_point":0,"end_point":0.49609375,"fade_curve":[{"x":0,"y":0.5},{"x":1,"y":0.5}]},{"start_point":0.49609375,"end_point":0.5,"fade_curve":[{"x":0,"y":0.5},{"x":0.5,"y":0.5},{"x":0.5,"y":0},{"x":1,"y":0}]},{"start_point":0.5,"end_point":1,"fade_curve":[{"x":0,"y":0},{"x":1,"y":0}]}]"#.to_string(),
+        );
+        map_a.insert(
+            "audio.fade_out_filter_cutoff_curves".to_string(),
+            r#"[{"start_point":0,"end_point":0.5,"fade_curve":[{"x":0,"y":0.5},{"x":1,"y":0.5}]},{"start_point":0.5,"end_point":1,"fade_curve":[{"x":0,"y":0.5},{"x":0,"y":0.5},{"x":1,"y":1},{"x":1,"y":1}]}]"#.to_string(),
+        );
+        map_a.insert(
+            "audio.fade_out_filter_resonance_curves".to_string(),
+            r#"[{"start_point":0,"end_point":1,"fade_curve":[{"x":0,"y":0.5},{"x":1,"y":0.5}]}]"#
+                .to_string(),
+        );
+
+        let mut map_b = HashMap::new();
+        map_b.insert("audio.fade_in_start_time".to_string(), "12800".to_string());
+        map_b.insert("audio.fade_in_duration".to_string(), "25600".to_string());
+        map_b.insert("audio.fade_overlap".to_string(), "26483".to_string());
+        map_b.insert(
+            "audio.fade_in_curves".to_string(),
+            r#"[{"start_point":0,"end_point":0.5,"fade_curve":[{"x":0,"y":0},{"x":1,"y":1}]},{"start_point":0.5,"end_point":1,"fade_curve":[{"x":0,"y":1},{"x":1,"y":1}]}]"#.to_string(),
+        );
+        map_b.insert(
+            "audio.fade_in_eq_low_gain_curves".to_string(),
+            r#"[{"start_point":0,"end_point":0.49609375,"fade_curve":[{"x":0,"y":0},{"x":1,"y":0}]},{"start_point":0.49609375,"end_point":0.5,"fade_curve":[{"x":0,"y":0},{"x":0.5,"y":0},{"x":0.5,"y":0.5},{"x":1,"y":0.5}]},{"start_point":0.5,"end_point":1,"fade_curve":[{"x":0,"y":0.5},{"x":1,"y":0.5}]}]"#.to_string(),
+        );
+
+        let spec = transition_from_fade_metadata(
+            TrackTransitionContext {
+                track_uri: "spotify:track:fixture_a",
+                row_uid: "row_a",
+                meta: &meta_a,
+            },
+            &map_a,
+            TrackTransitionContext {
+                track_uri: "spotify:track:fixture_b",
+                row_uid: "row_b",
+                meta: &meta_b,
+            },
+            &map_b,
+            &cfg,
+        )
+        .expect("valid transferred fade metadata must build TransitionSpec");
+
+        assert_eq!(spec.start_a_frame, ms_to_frames(170_444));
+        assert_eq!(spec.start_b_frame, ms_to_frames(12_800));
+        assert_eq!(spec.duration_beats, Some(64.0));
+        assert!(spec.tempo.as_ref().unwrap().beatmatched);
+
+        // Bipolar EQ semantics: 0.5 -> 1.0 linear unity, 0.0 -> Kill.
+        let eq_sem = spec.out_curves.eq_semantics.as_ref().unwrap();
+        let eq_start = apply_semantics(
+            eval_curves(spec.out_curves.eq_low.as_ref().unwrap(), 0.2).unwrap(),
+            eq_sem,
+        );
+        assert!((eq_start.as_linear_gain().unwrap() - 1.0).abs() < 1e-6);
+        let eq_end = apply_semantics(
+            eval_curves(spec.out_curves.eq_low.as_ref().unwrap(), 0.8).unwrap(),
+            eq_sem,
+        );
+        assert_eq!(eq_end.role, Some(SpecialRole::Kill));
+
+        // Resonance semantics: 0.5 -> neutral Butterworth Q (~0.7071).
+        let res_sem = spec.out_curves.filter_resonance_semantics.as_ref().unwrap();
+        let res_val = apply_semantics(
+            eval_curves(spec.out_curves.filter_resonance.as_ref().unwrap(), 0.5).unwrap(),
+            res_sem,
+        );
+        assert!((res_val.numeric.unwrap() - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+
+        // Pair consistency guard: mismatched `audio.fade_overlap` (e.g. queued track) must reject.
+        map_b.insert("audio.fade_overlap".to_string(), "14656".to_string());
+        assert!(
+            transition_from_fade_metadata(
+                TrackTransitionContext {
+                    track_uri: "spotify:track:fixture_a",
+                    row_uid: "row_a",
+                    meta: &meta_a,
+                },
+                &map_a,
+                TrackTransitionContext {
+                    track_uri: "spotify:track:fixture_b",
+                    row_uid: "row_b",
+                    meta: &meta_b,
+                },
+                &map_b,
+                &cfg,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn custom_recipe_handles_halftime_dnb_cut_and_preset_type_fallback() {
+        use crate::protocol::transition::{FilterFxStyle, PresetType, VolumeStyle};
+
+        let cfg = MixConfig::default();
+        let meta = TrackMixMetadata::default();
+
+        // 1. Half-time non-beatmatched custom cut (174 BPM -> 86.87 BPM, 5000 ms, volume cut + filter 6).
+        let mut preset_cut = Preset {
+            id: 1,
+            volume_style_override: MessageField::some(VolumeStyle {
+                id: 1,
+                ..Default::default()
+            }),
+            filter_fx_style_override: MessageField::some(FilterFxStyle {
+                id: 6,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        preset_cut.type_ = protobuf::EnumOrUnknown::new(PresetType::PRESET_TYPE_FADE);
+        let proto_cut = Transition {
+            overlap: MessageField::some(Overlap {
+                track_a_uri: "spotify:track:dnb_a".to_string(),
+                track_b_uri: "spotify:track:dnb_b".to_string(),
+                track_a_row_id: "r1".to_string(),
+                track_b_row_id: "r2".to_string(),
+                start_a_ms: 157_043,
+                start_b_ms: 62_814,
+                duration_ms: 5_000,
+                speed_a: Some(1.0),
+                speed_b: Some(1.0),
+                is_beatmatched: false,
+                bpm_a: 174.0,
+                bpm_b: 86.87,
+                item_speed_a: 1.0,
+                item_speed_b: 1.0,
+                ..Default::default()
+            }),
+            preset: MessageField::some(preset_cut),
+            is_overlap_override: true,
+            ..Default::default()
+        };
+        let spec_cut = transition_proto_to_spec(
+            &proto_cut,
+            TrackTransitionContext {
+                track_uri: "spotify:track:dnb_a",
+                row_uid: "r1",
+                meta: &meta,
+            },
+            TrackTransitionContext {
+                track_uri: "spotify:track:dnb_b",
+                row_uid: "r2",
+                meta: &meta,
+            },
+            &cfg,
+        )
+        .expect("custom cut recipe must produce spec");
+        assert!(spec_cut.tempo.is_none());
+        assert!(spec_cut.out_curves.filter_cutoff.is_some());
+
+        // 2. Newer preset ID (8) with `PRESET_TYPE_BEATMATCHED_FADE` falls back cleanly to BassSwap.
+        let mut preset_8 = Preset {
+            id: 8,
+            ..Default::default()
+        };
+        preset_8.type_ = protobuf::EnumOrUnknown::new(PresetType::PRESET_TYPE_BEATMATCHED_FADE);
+        let proto_bm = Transition {
+            overlap: MessageField::some(Overlap {
+                track_a_uri: "spotify:track:dnb_b".to_string(),
+                track_b_uri: "spotify:track:dnb_c".to_string(),
+                start_a_ms: 215_169,
+                start_b_ms: 74_481,
+                duration_ms: 11_035,
+                duration_bars: Some(8),
+                is_beatmatched: true,
+                bpm_a: 174.0,
+                bpm_b: 174.0,
+                ..Default::default()
+            }),
+            preset: MessageField::some(preset_8),
+            is_overlap_override: true,
+            ..Default::default()
+        };
+        let spec_bm = transition_proto_to_spec(
+            &proto_bm,
+            TrackTransitionContext {
+                track_uri: "spotify:track:dnb_b",
+                row_uid: "",
+                meta: &meta,
+            },
+            TrackTransitionContext {
+                track_uri: "spotify:track:dnb_c",
+                row_uid: "",
+                meta: &meta,
+            },
+            &cfg,
+        )
+        .expect("beatmatched preset 8 recipe must produce spec");
+        assert!(spec_bm.tempo.as_ref().unwrap().beatmatched);
+        assert_eq!(spec_bm.duration_beats, Some(32.0));
+        assert!(spec_bm.out_curves.eq_low.is_some());
+    }
+
+    #[test]
+    fn auto_synthesizer_restricts_secondary_cuepoints_to_outro_and_intro_windows() {
+        let cfg = MixConfig::default();
+
+        // Build vocal activity tracks at 10 Hz (`source_sample_rate_hz = 10`, `samples_between_windows = 1`)
+        // where Track A has heavy vocals around its outro (210..240 s) and zero vocals at an early phrase (35..65 s),
+        // and Track B has heavy vocals in its intro (0..35 s) and zero vocals deep in the middle (120..160 s).
+        let mut probs_a = vec![0i32; 2600];
+        for p in &mut probs_a[2100..2400] {
+            *p = 100;
+        }
+        let mut probs_b = vec![0i32; 2600];
+        for p in &mut probs_b[0..350] {
+            *p = 100;
+        }
+        let va_a = VocalActivity {
+            source_sample_rate_hz: 10.0,
+            samples_between_windows: 1,
+            first_window_sample_start: 0,
+            vocal_activity_probabilities: probs_a,
+            ..Default::default()
+        };
+        let va_b = VocalActivity {
+            source_sample_rate_hz: 10.0,
+            samples_between_windows: 1,
+            first_window_sample_start: 0,
+            vocal_activity_probabilities: probs_b,
+            ..Default::default()
+        };
+
+        let meta_a = TrackMixMetadata {
+            duration_ms: 256_000,
+            bpm: Some(150.0),
+            camelot_key: Some("2B".to_string()),
+            beats: Some(regular_beat_grid(150.0, 256.0)),
+            vocal_activity: Some(va_a),
+            cuepoints: Some(Cuepoints {
+                best_fade_in_cuepoint: MessageField::some(Cuepoint {
+                    position_ms: 25_600,
+                    tempo_bpm: 150.0,
+                    confidence: 0.7,
+                    ..Default::default()
+                }),
+                best_fade_out_cuepoint: MessageField::some(Cuepoint {
+                    position_ms: 230_000,
+                    tempo_bpm: 150.0,
+                    confidence: 0.5,
+                    ..Default::default()
+                }),
+                fade_out_cuepoints: vec![
+                    Cuepoint {
+                        position_ms: 51_200, // Early vocal-free phrase (must be rejected)
+                        tempo_bpm: 150.0,
+                        confidence: 0.95,
+                        ..Default::default()
+                    },
+                    Cuepoint {
+                        position_ms: 110_000, // Mid-track phrase (must be rejected)
+                        tempo_bpm: 150.0,
+                        confidence: 0.95,
+                        ..Default::default()
+                    },
+                    Cuepoint {
+                        position_ms: 205_000, // Valid vocal-free outro phrase (80% of 256 s)
+                        tempo_bpm: 150.0,
+                        confidence: 0.85,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            mixable: Some(true),
+            beatmatchability: Some(0.95),
+            ..Default::default()
+        };
+
+        // Leave `duration_ms = 0` on Track B (matching live Spirc where Track B isn't loaded yet)
+        // so duration must be inferred from Track B's `BEATS` grid tail.
+        let meta_b = TrackMixMetadata {
+            duration_ms: 0,
+            bpm: Some(150.0),
+            camelot_key: Some("2B".to_string()),
+            beats: Some(regular_beat_grid(150.0, 256.0)),
+            vocal_activity: Some(va_b),
+            cuepoints: Some(Cuepoints {
+                best_fade_in_cuepoint: MessageField::some(Cuepoint {
+                    position_ms: 16_000,
+                    tempo_bpm: 150.0,
+                    confidence: 0.5,
+                    ..Default::default()
+                }),
+                fade_in_cuepoints: vec![
+                    Cuepoint {
+                        position_ms: 48_000, // Valid vocal-free intro phrase (within <= 60 s)
+                        tempo_bpm: 150.0,
+                        confidence: 0.8,
+                        ..Default::default()
+                    },
+                    Cuepoint {
+                        position_ms: 140_000, // Mid-track phrase (must be rejected)
+                        tempo_bpm: 150.0,
+                        confidence: 0.99,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            mixable: Some(true),
+            beatmatchability: Some(0.95),
+            ..Default::default()
+        };
+
+        let spec = synthesize_auto_transition(&meta_a, &meta_b, &cfg)
+            .expect("auto synthesizer must find valid outro/intro pair");
+        let start_a_sec = spec.start_a_frame as f64 / f64::from(SAMPLE_RATE);
+        let start_b_sec = spec.start_b_frame as f64 / f64::from(SAMPLE_RATE);
+
+        // Track A must fade out in its outro region (>= 180 s), never at 38.4 s or 97 s.
+        assert!(
+            start_a_sec >= 180.0,
+            "Auto DJ cut off Track A too early: start_a_sec={start_a_sec}"
+        );
+        // Track B must enter in its intro region (<= 60 s), never at 140 s.
+        assert!(
+            start_b_sec <= 60.0,
+            "Auto DJ skipped too far into Track B: start_b_sec={start_b_sec}"
+        );
+
+        // Even when the ONLY secondary fade_out_cuepoints are early (51 s, 110 s) and the
+        // outro `best_fade_out_cuepoint` (230 s) has heavy vocal overlap, Auto DJ must still
+        // stay at the outro rather than cutting off the first half of Track A.
+        let mut meta_a_only_early = meta_a;
+        meta_a_only_early
+            .cuepoints
+            .as_mut()
+            .unwrap()
+            .fade_out_cuepoints
+            .retain(|c| c.position_ms < 150_000);
+        let mut meta_b_only_late = meta_b;
+        meta_b_only_late
+            .cuepoints
+            .as_mut()
+            .unwrap()
+            .fade_in_cuepoints
+            .retain(|c| c.position_ms > 100_000);
+
+        let spec_best = synthesize_auto_transition(&meta_a_only_early, &meta_b_only_late, &cfg)
+            .expect("auto synthesizer must fall back to best outro/intro cuepoints");
+        let best_start_a_sec = spec_best.start_a_frame as f64 / f64::from(SAMPLE_RATE);
+        let best_dur_sec = spec_best.duration_frames as f64 / f64::from(SAMPLE_RATE);
+        let best_end_a_sec = best_start_a_sec + best_dur_sec;
+        let best_start_b_sec = spec_best.start_b_frame as f64 / f64::from(SAMPLE_RATE);
+        assert!(
+            best_start_a_sec >= 200.0 && (best_end_a_sec - 230.0).abs() <= 2.0,
+            "expected outro aligned to best_fade_out_cuepoint (~230 s), got start={best_start_a_sec}, end={best_end_a_sec}"
+        );
+        assert!(
+            best_start_b_sec <= 20.0,
+            "expected intro best_fade_in_cuepoint (~16 s), got start_b_sec={best_start_b_sec}"
+        );
+    }
+
+    #[test]
+    fn classify_context_mix_signal_respects_explicit_modes_off_over_track_metadata() {
+        let mut track_with_fade = ProvidedTrack::default();
+        track_with_fade.metadata.insert(
+            "audio.fade_out_start_time".to_string(),
+            "170444".to_string(),
+        );
+
+        // Track fade metadata enables mix when session modes are unspecified.
+        assert_eq!(
+            classify_context_mix_signal(None, None, Some(&track_with_fade), None),
+            ContextMixSignal::Enabled
+        );
+
+        // Explicit session mode OFF overrides track fade metadata and context metadata.
+        let mut modes_off = HashMap::new();
+        modes_off.insert("automix.mode".to_string(), "off".to_string());
+        let mut ctx_on = HashMap::new();
+        ctx_on.insert("is_mixed".to_string(), "true".to_string());
+        assert_eq!(
+            classify_context_mix_signal(
+                Some(&modes_off),
+                Some(&ctx_on),
+                Some(&track_with_fade),
+                None
+            ),
+            ContextMixSignal::Disabled
+        );
+
+        // Explicit session mode ON enables mix even without track metadata.
+        let mut modes_on = HashMap::new();
+        modes_on.insert("automix.mode".to_string(), "mixed".to_string());
+        assert_eq!(
+            classify_context_mix_signal(Some(&modes_on), None, None, None),
+            ContextMixSignal::Enabled
+        );
+
+        // No hints anywhere stays Unspecified so playlist MIX_STATE is consulted.
+        assert_eq!(
+            classify_context_mix_signal(None, None, None, None),
+            ContextMixSignal::Unspecified
+        );
+    }
+
+    #[test]
+    fn mismatched_meta_a_recipe_does_not_shadow_valid_meta_b_recipe_and_fade_respects_non_bm() {
+        let cfg = MixConfig::default();
+        let meta_a = TrackMixMetadata {
+            duration_ms: 200_000,
+            bpm: Some(140.0),
+            beatmatchability: Some(0.95),
+            ..Default::default()
+        };
+        let meta_b = TrackMixMetadata {
+            duration_ms: 210_000,
+            bpm: Some(145.0),
+            beatmatchability: Some(0.95),
+            ..Default::default()
+        };
+
+        // 1. Track A carries a stale recipe for (prev -> A) while Track B carries valid (A -> B).
+        let stale_tr = Transition {
+            overlap: MessageField::some(Overlap {
+                track_a_uri: "spotify:track:prev".to_string(),
+                track_b_uri: "spotify:track:aaa".to_string(),
+                start_a_ms: 100_000,
+                start_b_ms: 0,
+                duration_ms: 8_000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let valid_tr = Transition {
+            overlap: MessageField::some(Overlap {
+                track_a_uri: "spotify:track:aaa".to_string(),
+                track_b_uri: "spotify:track:bbb".to_string(),
+                start_a_ms: 170_000,
+                start_b_ms: 4_000,
+                duration_ms: 10_000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut map_a = HashMap::new();
+        map_a.insert(
+            "transition_recipe".to_string(),
+            BASE64.encode(&stale_tr.write_to_bytes().unwrap()),
+        );
+        let mut map_b = HashMap::new();
+        map_b.insert(
+            "transition_recipe".to_string(),
+            BASE64.encode(&valid_tr.write_to_bytes().unwrap()),
+        );
+        let candidates = collect_track_metadata_recipes(&map_a, &map_b);
+        assert_eq!(candidates.len(), 2);
+        let ctx_a = TrackTransitionContext {
+            track_uri: "spotify:track:aaa",
+            row_uid: "r1",
+            meta: &meta_a,
+        };
+        let ctx_b = TrackTransitionContext {
+            track_uri: "spotify:track:bbb",
+            row_uid: "r2",
+            meta: &meta_b,
+        };
+        let matched = candidates
+            .iter()
+            .find_map(|p| transition_proto_to_spec(p, ctx_a, ctx_b, &cfg))
+            .expect("valid recipe on meta_b must be matched after stale meta_a fails");
+        assert_eq!(matched.start_a_frame, ms_to_frames(170_000));
+        assert_eq!(matched.start_b_frame, ms_to_frames(4_000));
+
+        // 2. Priority 2 transferred fade with different BPMs (140 vs 145) and EQUAL fade durations
+        //    (5000 ms == 5000 ms) is a non-beatmatched fade/cut and must NOT force beatmatching.
+        let mut fade_a = HashMap::new();
+        fade_a.insert(
+            "audio.fade_out_start_time".to_string(),
+            "180000".to_string(),
+        );
+        fade_a.insert("audio.fade_out_duration".to_string(), "5000".to_string());
+        let mut fade_b = HashMap::new();
+        fade_b.insert("audio.fade_in_start_time".to_string(), "0".to_string());
+        fade_b.insert("audio.fade_in_duration".to_string(), "5000".to_string());
+        fade_b.insert("audio.fade_overlap".to_string(), "5000".to_string());
+        let fade_spec = transition_from_fade_metadata(ctx_a, &fade_a, ctx_b, &fade_b, &cfg)
+            .expect("valid non-beatmatched transferred fade must resolve");
+        assert!(
+            fade_spec.tempo.is_none(),
+            "equal-duration fade between different BPMs must not force beatmatching"
+        );
+    }
+}

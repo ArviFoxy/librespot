@@ -1,3 +1,11 @@
+#[cfg(feature = "mix-transitions")]
+use crate::mix::{
+    MixMode,
+    resolver::{
+        TransitionResolveRequest, TransitionResolveResult, TransitionResolver,
+        classify_context_mix_signal,
+    },
+};
 use crate::{
     LoadContextOptions, LoadRequestOptions, PlayContext,
     context_resolver::{ContextAction, ContextResolver, ResolveContext},
@@ -95,6 +103,15 @@ struct SpircTask {
 
     context_resolver: ContextResolver,
 
+    #[cfg(feature = "mix-transitions")]
+    transition_resolver: TransitionResolver,
+    #[cfg(feature = "mix-transitions")]
+    transition_generation: u64,
+    #[cfg(feature = "mix-transitions")]
+    transition_tx: mpsc::UnboundedSender<TransitionResolveResult>,
+    #[cfg(feature = "mix-transitions")]
+    transition_rx: Option<mpsc::UnboundedReceiver<TransitionResolveResult>>,
+
     emit_set_queue_events: bool,
 
     shutdown: bool,
@@ -177,6 +194,8 @@ impl Spirc {
         debug!("new Spirc[{spirc_id}]");
 
         let emit_set_queue_events = config.emit_set_queue_events;
+        #[cfg(feature = "mix-transitions")]
+        let mix_config = config.mix_config.clone();
         let connect_state = ConnectState::new(config, &session);
 
         let connection_id_update = session
@@ -226,6 +245,8 @@ impl Spirc {
         let _ = session.login5().auth_token().await?;
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        #[cfg(feature = "mix-transitions")]
+        let (transition_tx, transition_rx) = mpsc::unbounded_channel();
 
         let player_events = player.get_player_event_channel();
 
@@ -252,6 +273,15 @@ impl Spirc {
             player_events: Some(player_events),
 
             context_resolver: ContextResolver::new(session.clone()),
+
+            #[cfg(feature = "mix-transitions")]
+            transition_resolver: TransitionResolver::new(mix_config),
+            #[cfg(feature = "mix-transitions")]
+            transition_generation: 0,
+            #[cfg(feature = "mix-transitions")]
+            transition_tx,
+            #[cfg(feature = "mix-transitions")]
+            transition_rx: Some(transition_rx),
 
             emit_set_queue_events,
 
@@ -483,6 +513,10 @@ impl SpircTask {
         while !self.session.is_invalid() && !self.shutdown {
             let commands = self.commands.as_mut();
             let player_events = self.player_events.as_mut();
+            #[cfg(feature = "mix-transitions")]
+            let transition_results = self.transition_rx.as_mut();
+            #[cfg(not(feature = "mix-transitions"))]
+            let transition_results: Option<&mut mpsc::UnboundedReceiver<()>> = None;
 
             // when state and volume update have a higher priority than context resolving
             // because of that the context resolving has to wait, so that the other tasks can finish
@@ -554,6 +588,10 @@ impl SpircTask {
                         error!("could not dispatch player event: {e}");
                     }
                 },
+                resolved = async { transition_results?.recv().await }, if transition_results.is_some() => if let Some(_resolved) = resolved {
+                    #[cfg(feature = "mix-transitions")]
+                    self.handle_transition_resolved(_resolved);
+                },
                 _ = async { sleep(UPDATE_STATE_DELAY).await }, if self.update_state => {
                     self.update_state = false;
 
@@ -597,6 +635,8 @@ impl SpircTask {
                 }, if allow_context_resolving && self.context_resolver.has_next() => {
                     let update_state = self.handle_next_context(next_context);
                     if update_state {
+                        #[cfg(feature = "mix-transitions")]
+                        self.trigger_transition_resolve();
                         if let Err(why) = self.notify().await {
                             error!("update after context resolving failed: {why}")
                         }
@@ -762,11 +802,15 @@ impl SpircTask {
             SpircCommand::RepeatTrack(repeat) => self.handle_repeat_track(repeat),
             SpircCommand::SetPosition(position) => self.handle_seek(position),
             SpircCommand::SetVolume(volume) => self.set_volume(volume),
-            SpircCommand::Load(command) => self.handle_load(command, None, None).await?,
+            SpircCommand::Load(command) => self.handle_load(command, None, None, None).await?,
             SpircCommand::AddToQueue(uri) => self.handle_add_to_queue(uri).await,
             SpircCommand::ClearQueue => {
+                #[cfg(feature = "mix-transitions")]
+                self.player.cancel_transition();
                 self.connect_state.clear_queue()?;
                 self.emit_set_queue_event();
+                #[cfg(feature = "mix-transitions")]
+                self.trigger_transition_resolve();
             }
         };
 
@@ -777,6 +821,8 @@ impl SpircTask {
         if let PlayerEvent::TrackChanged { audio_item } = event {
             self.connect_state.update_duration(audio_item.duration_ms);
             self.update_state = true;
+            #[cfg(feature = "mix-transitions")]
+            self.trigger_transition_resolve();
             return Ok(());
         }
 
@@ -892,6 +938,31 @@ impl SpircTask {
             PlayerEvent::TimeToPreloadNextTrack { .. } => {
                 self.handle_preload_next_track();
                 return Ok(());
+            }
+            #[cfg(feature = "mix-transitions")]
+            PlayerEvent::TransitionStarted {
+                outgoing_track_id,
+                incoming_track_id,
+                ..
+            } => {
+                debug!("==> TransitionStarted: <{outgoing_track_id}> -> <{incoming_track_id}>");
+                return Ok(());
+            }
+            #[cfg(feature = "mix-transitions")]
+            PlayerEvent::TransitionCommit {
+                incoming_track_id,
+                incoming_play_request_id,
+                incoming_position_ms,
+                ..
+            } => {
+                debug!(
+                    "==> TransitionCommit: <{incoming_track_id}> at {incoming_position_ms} ms (req {incoming_play_request_id})"
+                );
+                self.handle_transition_commit(
+                    &incoming_track_id,
+                    incoming_play_request_id,
+                    incoming_position_ms,
+                )?;
             }
             PlayerEvent::Unavailable { track_id, .. } => {
                 self.handle_unavailable(&track_id)?;
@@ -1078,6 +1149,12 @@ impl SpircTask {
                         self.connect_state.context_uri()
                     )
                 } else {
+                    #[cfg(feature = "mix-transitions")]
+                    {
+                        self.player.cancel_transition();
+                        let ctx_uri = self.connect_state.context_uri().clone();
+                        self.transition_resolver.invalidate_playlist(&ctx_uri);
+                    }
                     self.context_resolver.add(ResolveContext::from_context(
                         update_context.context,
                         ContextType::Default,
@@ -1110,6 +1187,13 @@ impl SpircTask {
                     None => Err(SpircError::NoUri("context"))?,
                 };
 
+                let modes = play
+                    .options
+                    .player_options_override
+                    .as_mut()
+                    .map(|overrides| std::mem::take(&mut overrides.modes))
+                    .filter(|m| !m.is_empty());
+
                 let context_options = play
                     .options
                     .player_options_override
@@ -1135,6 +1219,7 @@ impl SpircTask {
                     },
                     play.context.pages.pop(),
                     fallback_index,
+                    modes,
                 )
                 .await?;
 
@@ -1152,12 +1237,20 @@ impl SpircTask {
             }
             SetRepeatingTrack(repeat_track) => self.handle_repeat_track(repeat_track.value),
             AddToQueue(add_to_queue) => {
+                #[cfg(feature = "mix-transitions")]
+                self.player.cancel_transition();
                 self.connect_state.add_to_queue(add_to_queue.track, true);
                 self.emit_set_queue_event();
+                #[cfg(feature = "mix-transitions")]
+                self.trigger_transition_resolve();
             }
             SetQueue(set_queue) => {
+                #[cfg(feature = "mix-transitions")]
+                self.player.cancel_transition();
                 self.connect_state.handle_set_queue(set_queue);
                 self.emit_set_queue_event();
+                #[cfg(feature = "mix-transitions")]
+                self.trigger_transition_resolve();
             }
             SetOptions(set_options) => {
                 if let Some(repeat_context) = set_options.repeating_context {
@@ -1171,6 +1264,15 @@ impl SpircTask {
                 let shuffle = set_options.shuffling_context;
                 if let Some(shuffle) = shuffle {
                     self.handle_shuffle(shuffle)?;
+                }
+
+                if let Some(modes) = set_options.modes {
+                    debug!("set_options modes: {modes:?}");
+                    #[cfg(feature = "mix-transitions")]
+                    self.player.cancel_transition();
+                    self.connect_state.set_modes(modes);
+                    #[cfg(feature = "mix-transitions")]
+                    self.trigger_transition_resolve();
                 }
             }
             SkipNext(skip_next) => self.handle_next(skip_next.track.map(|t| t.uri))?,
@@ -1367,6 +1469,7 @@ impl SpircTask {
         cmd: LoadRequest,
         page: Option<ContextPage>,
         fallback_index: Option<usize>,
+        modes: Option<std::collections::HashMap<String, String>>,
     ) -> Result<(), Error> {
         self.connect_state
             .reset_context(if let PlayContext::Uri(ref uri) = cmd.context {
@@ -1433,6 +1536,11 @@ impl SpircTask {
             self.connect_state.set_shuffle(options.shuffle);
             self.connect_state.set_repeat_context(options.repeat);
             self.connect_state.set_repeat_track(options.repeat_track);
+        }
+
+        if let Some(modes) = modes {
+            debug!("loading with modes: {modes:?}");
+            self.connect_state.set_modes(modes);
         }
 
         if matches!(cmd_options.context_options, Some(LoadContextOptions::Options(ref o)) if o.shuffle)
@@ -1626,23 +1734,43 @@ impl SpircTask {
     }
 
     fn handle_shuffle(&mut self, shuffle: bool) -> Result<(), Error> {
+        #[cfg(feature = "mix-transitions")]
+        self.player.cancel_transition();
         self.player.emit_shuffle_changed_event(shuffle);
-        self.connect_state.handle_shuffle(shuffle)
+        let res = self.connect_state.handle_shuffle(shuffle);
+        #[cfg(feature = "mix-transitions")]
+        if res.is_ok() {
+            self.trigger_transition_resolve();
+        }
+        res
     }
 
     fn handle_repeat_context(&mut self, repeat: bool) -> Result<(), Error> {
+        #[cfg(feature = "mix-transitions")]
+        self.player.cancel_transition();
         self.player
             .emit_repeat_changed_event(repeat, self.connect_state.repeat_track());
-        self.connect_state.handle_set_repeat_context(repeat)
+        let res = self.connect_state.handle_set_repeat_context(repeat);
+        #[cfg(feature = "mix-transitions")]
+        if res.is_ok() {
+            self.trigger_transition_resolve();
+        }
+        res
     }
 
     fn handle_repeat_track(&mut self, repeat: bool) {
+        #[cfg(feature = "mix-transitions")]
+        self.player.cancel_transition();
         self.player
             .emit_repeat_changed_event(self.connect_state.repeat_context(), repeat);
         self.connect_state.set_repeat_track(repeat);
+        #[cfg(feature = "mix-transitions")]
+        self.trigger_transition_resolve();
     }
 
     async fn handle_add_to_queue(&mut self, uri: SpotifyUri) {
+        #[cfg(feature = "mix-transitions")]
+        self.player.cancel_transition();
         let track_uris: Vec<String> = match uri {
             SpotifyUri::Track { .. } | SpotifyUri::Episode { .. } | SpotifyUri::Local { .. } => {
                 vec![uri.to_uri()]
@@ -1672,6 +1800,8 @@ impl SpircTask {
             self.connect_state.add_to_queue(track, true);
         }
         self.emit_set_queue_event();
+        #[cfg(feature = "mix-transitions")]
+        self.trigger_transition_resolve();
     }
 
     fn handle_preload_next_track(&mut self) {
@@ -1699,6 +1829,8 @@ impl SpircTask {
     fn handle_unavailable(&mut self, track_id: &SpotifyUri) -> Result<(), Error> {
         self.connect_state.mark_unavailable(track_id)?;
         self.handle_preload_next_track();
+        #[cfg(feature = "mix-transitions")]
+        self.trigger_transition_resolve();
 
         Ok(())
     }
@@ -1802,6 +1934,129 @@ impl SpircTask {
         self.set_volume(volume);
     }
 
+    #[cfg(feature = "mix-transitions")]
+    fn trigger_transition_resolve(&mut self) {
+        if self.transition_resolver.config().mode == MixMode::Off
+            || self.connect_state.repeat_track()
+        {
+            return;
+        }
+        let Some((current, next, current_duration_ms)) =
+            self.connect_state.transition_pair_snapshot()
+        else {
+            return;
+        };
+        let (Ok(current_track_id), Ok(next_track_id)) = (
+            SpotifyUri::from_uri(&current.uri),
+            SpotifyUri::from_uri(&next.uri),
+        ) else {
+            return;
+        };
+
+        // Only resolve transitions for Spotify tracks (skip podcasts/episodes/local files).
+        if !matches!(current_track_id, SpotifyUri::Track { .. })
+            || !matches!(next_track_id, SpotifyUri::Track { .. })
+        {
+            return;
+        }
+
+        self.transition_generation = self.transition_generation.wrapping_add(1);
+        let generation = self.transition_generation;
+
+        let ctx_meta = self
+            .connect_state
+            .get_context(ContextType::Default)
+            .ok()
+            .map(|c| &c.metadata);
+        let context_mix_signal = classify_context_mix_signal(
+            self.connect_state.modes(),
+            ctx_meta,
+            Some(&current),
+            Some(&next),
+        );
+
+        let req = TransitionResolveRequest {
+            generation,
+            context_uri: self.connect_state.context_uri().clone(),
+            context_mix_signal,
+            current_track_id,
+            current_row_uid: current.uid,
+            current_duration_ms,
+            current_metadata: current.metadata,
+            next_track_id,
+            next_row_uid: next.uid,
+            next_duration_ms: 0,
+            next_metadata: next.metadata,
+        };
+
+        let resolver = self.transition_resolver.clone();
+        let session = self.session.clone();
+        let tx = self.transition_tx.clone();
+        tokio::spawn(async move {
+            let resolved = resolver.resolve(&session, req).await;
+            let _ = tx.send(resolved);
+        });
+    }
+
+    #[cfg(feature = "mix-transitions")]
+    fn handle_transition_resolved(&mut self, resolved: TransitionResolveResult) {
+        if resolved.generation != self.transition_generation {
+            return;
+        }
+        let Some((current, next, _)) = self.connect_state.transition_pair_snapshot() else {
+            return;
+        };
+        if current.uri != resolved.current_track_id.to_uri()
+            || next.uri != resolved.next_track_id.to_uri()
+        {
+            return;
+        }
+        if let Some(spec) = resolved.spec {
+            self.player.schedule_transition(
+                resolved.current_track_id,
+                resolved.next_track_id,
+                spec,
+            );
+        }
+    }
+
+    #[cfg(feature = "mix-transitions")]
+    fn handle_transition_commit(
+        &mut self,
+        incoming_track_id: &SpotifyUri,
+        incoming_play_request_id: u64,
+        incoming_position_ms: u32,
+    ) -> Result<(), Error> {
+        if !self.connect_state.commit_transition_to(incoming_track_id)? {
+            warn!(
+                "TransitionCommit for <{incoming_track_id}> did not match next track in ConnectState; keeping existing queue and play_request_id intact"
+            );
+            return Ok(());
+        }
+
+        self.add_autoplay_resolving_when_required();
+        self.play_request_id = Some(incoming_play_request_id);
+
+        let now = self.now_ms();
+        self.connect_state
+            .update_position(incoming_position_ms, now);
+        self.play_status = match self.play_status {
+            SpircPlayStatus::Paused { .. } => SpircPlayStatus::Paused {
+                position_ms: incoming_position_ms,
+                preloading_of_next_track_triggered: false,
+            },
+            _ => SpircPlayStatus::Playing {
+                nominal_start_time: now - i64::from(incoming_position_ms),
+                preloading_of_next_track_triggered: false,
+            },
+        };
+        self.connect_state.set_status(&self.play_status);
+        // Transition resolution for the new `(incoming -> next)` pair is triggered by the
+        // `PlayerEvent::TrackChanged` emitted immediately after `TransitionCommit`, once
+        // the incoming track's real `duration_ms` has been updated in `ConnectState`.
+        Ok(())
+    }
+
     fn handle_playlist_modification(
         &mut self,
         playlist_modification_info: PlaylistModificationInfo,
@@ -1819,6 +2074,11 @@ impl SpircTask {
         }
 
         debug!("playlist modification for current context: {uri}");
+        #[cfg(feature = "mix-transitions")]
+        {
+            self.player.cancel_transition();
+            self.transition_resolver.invalidate_playlist(&uri);
+        }
         self.context_resolver.add(ResolveContext::from_uri(
             uri,
             self.connect_state.current_track(|t| &t.uri),
