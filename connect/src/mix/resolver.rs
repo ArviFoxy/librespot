@@ -898,7 +898,7 @@ fn vocal_prob_at(va: &VocalActivity, sec: f64) -> f64 {
 }
 
 /// Estimate vocal clash energy `mean_t(v_a(t) * v_b(t))` over an overlap window.
-fn vocal_clash_score(
+pub fn vocal_clash_score(
     va_a: Option<&VocalActivity>,
     va_b: Option<&VocalActivity>,
     start_a_sec: f64,
@@ -1639,7 +1639,12 @@ impl TransitionResolver {
     }
 }
 
-fn apply_extension_to_track_meta(meta: &mut TrackMixMetadata, kind: ExtensionKind, bytes: &[u8]) {
+/// Decode and merge a single Spotify extended-metadata payload into [`TrackMixMetadata`].
+pub fn apply_extension_to_track_meta(
+    meta: &mut TrackMixMetadata,
+    kind: ExtensionKind,
+    bytes: &[u8],
+) {
     if bytes.is_empty() {
         return;
     }

@@ -1031,6 +1031,434 @@ fn run_verify_catalog(path: &Path) {
     }
 }
 
+#[cfg(not(feature = "mix-transitions"))]
+async fn run_eval_automix(
+    _catalog_path: &Path,
+    _meta_cache: Option<&Path>,
+    _eval_out: Option<&Path>,
+    _cache_dir: Option<&Path>,
+    _token: Option<&str>,
+) {
+    eprintln!("--eval-automix requires `--features mix-transitions`");
+    exit(1);
+}
+
+#[cfg(feature = "mix-transitions")]
+async fn run_eval_automix(
+    catalog_path: &Path,
+    meta_cache_path: Option<&Path>,
+    eval_out_path: Option<&Path>,
+    cache_dir: Option<&Path>,
+    token: Option<&str>,
+) {
+    use librespot::{
+        connect::mix::{
+            MixConfig,
+            resolver::{
+                TrackMixMetadata, apply_extension_to_track_meta, camelot_compatibility_tier,
+                synthesize_auto_transition, vocal_clash_score,
+            },
+        },
+        playback::{SAMPLE_RATE, mix::beat_clock::fold_bpm_octave},
+        protocol::metadata::Track as ProtoTrack,
+    };
+
+    const AUTO_EXT_KINDS: &[ExtensionKind] = &[
+        ExtensionKind::TRACK_V4,
+        ExtensionKind::AUDIO_ATTRIBUTES_V2,
+        ExtensionKind::BEATS,
+        ExtensionKind::CUEPOINTS,
+        ExtensionKind::VOCAL_ACTIVITY,
+        ExtensionKind::MIXABILITY,
+        ExtensionKind::AUTOMIX_MODE,
+    ];
+
+    // 1. Collect all unique Auto-Mix pairs (wire-only + client-fallback) from observations.jsonl.
+    struct AutoPairRow {
+        kind: &'static str,
+        context_uri: String,
+        track_a: String,
+        track_b: String,
+        fade_a: BTreeMap<String, String>,
+        fade_b: BTreeMap<String, String>,
+    }
+
+    let file = fs::File::open(catalog_path).unwrap_or_else(|e| {
+        eprintln!("Failed to open {}: {e}", catalog_path.display());
+        exit(1);
+    });
+    let mut pairs_map: BTreeMap<(String, String), AutoPairRow> = BTreeMap::new();
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if !v
+            .get("has_wire_curves")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let to_map = |field: &str| -> BTreeMap<String, String> {
+            v.get(field)
+                .and_then(serde_json::Value::as_object)
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, val)| val.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let fade_a = to_map("fade_a");
+        let fade_b = to_map("fade_b");
+        let kind = if let Some(b64) = v
+            .get("recipe_b64")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let Some(ov) = BASE64
+                .decode(b64.as_bytes())
+                .ok()
+                .and_then(|b| Transition::parse_from_bytes(&b).ok())
+                .and_then(|t| t.overlap.into_option())
+            else {
+                continue;
+            };
+            let w_sa = fade_a
+                .get("audio.fade_out_start_time")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(-1);
+            let w_dur = fade_a
+                .get("audio.fade_out_duration")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(-1);
+            if (w_sa - i64::from(ov.start_a_ms)).abs() <= 50
+                && (w_dur - i64::from(ov.duration_ms)).abs() <= 50
+            {
+                continue; // Exact user-defined recipe, not auto-mix
+            }
+            "client_fallback"
+        } else {
+            "wire_only"
+        };
+
+        let ta = v
+            .get("track_a")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let tb = v
+            .get("track_b")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if ta.is_empty() || tb.is_empty() {
+            continue;
+        }
+        let ctx = v
+            .get("context_uri")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        pairs_map
+            .entry((ta.clone(), tb.clone()))
+            .or_insert(AutoPairRow {
+                kind,
+                context_uri: ctx,
+                track_a: ta,
+                track_b: tb,
+                fade_a,
+                fade_b,
+            });
+    }
+
+    let mut unique_tracks: BTreeSet<String> = BTreeSet::new();
+    for p in pairs_map.values() {
+        unique_tracks.insert(p.track_a.clone());
+        unique_tracks.insert(p.track_b.clone());
+    }
+    println!(
+        "Loaded {} unique Auto-Mix pairs across {} unique tracks",
+        pairs_map.len(),
+        unique_tracks.len()
+    );
+
+    // 2. Load or fetch+persist raw extension bytes per track in `--meta-cache`.
+    // Format: { "<track_uri>": { "<ExtensionKindDebug>": "<base64>" } }
+    let mut raw_cache: BTreeMap<String, BTreeMap<String, String>> = meta_cache_path
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let missing: Vec<String> = unique_tracks
+        .iter()
+        .filter(|u| !raw_cache.contains_key(*u))
+        .cloned()
+        .collect();
+
+    if !missing.is_empty() {
+        println!(
+            "Fetching extended metadata for {} uncached tracks (batching 30 per RPC)...",
+            missing.len()
+        );
+        let session_config = SessionConfig::default();
+        let cache =
+            cache_dir.map(|dir| Cache::new(Some(dir), None, None, None).expect("init cache"));
+        let credentials = if let Some(tok) = token {
+            Credentials::with_access_token(tok)
+        } else if let Some(creds) = cache.as_ref().and_then(Cache::credentials) {
+            creds
+        } else {
+            eprintln!("Need --cache or --token to fetch missing track metadata");
+            exit(1);
+        };
+        let session = Session::new(session_config, cache);
+        session
+            .connect(credentials, false)
+            .await
+            .expect("connect Spotify session");
+
+        for chunk in missing.chunks(30) {
+            for u in chunk {
+                raw_cache.entry(u.clone()).or_default();
+            }
+            let reqs: Vec<(&str, &[ExtensionKind])> =
+                chunk.iter().map(|u| (u.as_str(), AUTO_EXT_KINDS)).collect();
+            match session.spclient().get_extended_metadata_entries(reqs).await {
+                Ok(entries) => {
+                    for e in entries {
+                        if matches!(e.provider_error_status, None | Some(0) | Some(200..=299))
+                            && matches!(e.status_code, None | Some(0) | Some(200))
+                        {
+                            if let Some(data) = e.data.as_deref() {
+                                if !data.is_empty() {
+                                    raw_cache
+                                        .entry(e.entity_uri)
+                                        .or_default()
+                                        .insert(format!("{:?}", e.kind), BASE64.encode(data));
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Batch fetch failed: {e}");
+                    exit(1);
+                }
+            }
+        }
+        session.shutdown();
+
+        if let Some(p) = meta_cache_path {
+            if let Some(parent) = p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let json = serde_json::to_string_pretty(&raw_cache).expect("serialize meta cache");
+            fs::write(p, json).expect("write meta cache");
+            println!("Persisted metadata cache to {}", p.display());
+        }
+    } else {
+        println!(
+            "All {} tracks found in local metadata cache (100% offline).",
+            unique_tracks.len()
+        );
+    }
+
+    // 3. Reconstruct TrackMixMetadata + track name for every track.
+    let mut parsed_meta: BTreeMap<String, (TrackMixMetadata, String)> = BTreeMap::new();
+    for (uri, exts) in &raw_cache {
+        let mut meta = TrackMixMetadata::default();
+        let mut name = String::new();
+        for &kind in AUTO_EXT_KINDS {
+            let key = format!("{kind:?}");
+            if let Some(b64) = exts.get(&key) {
+                if let Ok(bytes) = BASE64.decode(b64.as_bytes()) {
+                    if kind == ExtensionKind::TRACK_V4 {
+                        if let Ok(tr) = ProtoTrack::parse_from_bytes(&bytes) {
+                            if tr.duration() > 0 {
+                                meta.duration_ms = tr.duration() as u32;
+                            }
+                            name = tr.name().to_string();
+                        }
+                    } else {
+                        apply_extension_to_track_meta(&mut meta, kind, &bytes);
+                    }
+                }
+            }
+        }
+        parsed_meta.insert(uri.clone(), (meta, name));
+    }
+
+    // 4. Evaluate our Auto-Mix synthesizer on every pair and write structured comparison JSON.
+    let cfg = MixConfig::default();
+    let mut rows_out: Vec<serde_json::Value> = Vec::with_capacity(pairs_map.len());
+    let frames_to_ms = |f: u64| -> f64 { (f as f64 * 1000.0) / f64::from(SAMPLE_RATE) };
+
+    for p in pairs_map.values() {
+        let (meta_a, name_a) = parsed_meta.get(&p.track_a).cloned().unwrap_or_default();
+        let (meta_b, name_b) = parsed_meta.get(&p.track_b).cloned().unwrap_or_default();
+
+        let sp_sa = p
+            .fade_a
+            .get("audio.fade_out_start_time")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let sp_da = p
+            .fade_a
+            .get("audio.fade_out_duration")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let sp_sb = p
+            .fade_b
+            .get("audio.fade_in_start_time")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let sp_db = p
+            .fade_b
+            .get("audio.fade_in_duration")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let sp_ovl = p
+            .fade_b
+            .get("audio.fade_overlap")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(sp_da);
+
+        let sp_clash = vocal_clash_score(
+            meta_a.vocal_activity.as_ref(),
+            meta_b.vocal_activity.as_ref(),
+            sp_sa / 1000.0,
+            sp_sb / 1000.0,
+            sp_da / 1000.0,
+        );
+
+        let our_spec = synthesize_auto_transition(&meta_a, &meta_b, &cfg);
+        let our_json = our_spec.as_ref().map(|s| {
+            let sa = frames_to_ms(s.start_a_frame);
+            let sb = frames_to_ms(s.start_b_frame);
+            let dur = frames_to_ms(s.duration_frames);
+            let clash = vocal_clash_score(
+                meta_a.vocal_activity.as_ref(),
+                meta_b.vocal_activity.as_ref(),
+                sa / 1000.0,
+                sb / 1000.0,
+                dur / 1000.0,
+            );
+            let preset_label = if s.tempo.is_none() {
+                "SimpleFade"
+            } else if s.in_curves.filter_cutoff.is_some() {
+                "BassSwapHpFilterIn"
+            } else {
+                "BassSwap"
+            };
+            serde_json::json!({
+                "start_a_ms": sa.round(),
+                "end_a_ms": (sa + dur).round(),
+                "start_b_ms": sb.round(),
+                "dur_ms": dur.round(),
+                "beatmatched": s.tempo.as_ref().is_some_and(|t| t.beatmatched),
+                "duration_beats": s.duration_beats,
+                "bars": s.duration_beats.map(|b| (b / 4.0).round() as u32),
+                "preset": preset_label,
+                "vocal_clash": clash,
+            })
+        });
+
+        let key_tier = camelot_compatibility_tier(
+            meta_a.camelot_key.as_deref(),
+            meta_b.camelot_key.as_deref(),
+        );
+        let folded_bpm_ratio = match (meta_a.bpm, meta_b.bpm) {
+            (Some(ba), Some(bb)) if ba > 20.0 && bb > 20.0 => {
+                let fb = fold_bpm_octave(ba, bb);
+                Some((fb / ba).max(ba / fb))
+            }
+            _ => None,
+        };
+
+        let best_out_a = meta_a
+            .cuepoints
+            .as_ref()
+            .and_then(|c| c.best_fade_out_cuepoint.as_ref())
+            .map(|c| c.position_ms);
+        let best_in_b = meta_b
+            .cuepoints
+            .as_ref()
+            .and_then(|c| c.best_fade_in_cuepoint.as_ref())
+            .map(|c| c.position_ms);
+        let all_out_a: Vec<i64> = meta_a
+            .cuepoints
+            .as_ref()
+            .map(|c| c.fade_out_cuepoints.iter().map(|q| q.position_ms).collect())
+            .unwrap_or_default();
+        let all_in_b: Vec<i64> = meta_b
+            .cuepoints
+            .as_ref()
+            .map(|c| c.fade_in_cuepoints.iter().map(|q| q.position_ms).collect())
+            .unwrap_or_default();
+
+        rows_out.push(serde_json::json!({
+            "kind": p.kind,
+            "context_uri": p.context_uri,
+            "track_a": p.track_a,
+            "track_b": p.track_b,
+            "name_a": name_a,
+            "name_b": name_b,
+            "meta": {
+                "dur_a_ms": meta_a.duration_ms,
+                "dur_b_ms": meta_b.duration_ms,
+                "bpm_a": meta_a.bpm,
+                "bpm_b": meta_b.bpm,
+                "folded_bpm_ratio": folded_bpm_ratio,
+                "key_a": meta_a.camelot_key,
+                "key_b": meta_b.camelot_key,
+                "key_tier": key_tier,
+                "mixable_a": meta_a.mixable,
+                "mixable_b": meta_b.mixable,
+                "bm_score_a": meta_a.beatmatchability,
+                "bm_score_b": meta_b.beatmatchability,
+                "best_out_a_ms": best_out_a,
+                "best_in_b_ms": best_in_b,
+                "all_out_a_ms": all_out_a,
+                "all_in_b_ms": all_in_b,
+                "automix_style_a": meta_a.automix_style.map(|s| format!("{s:?}")),
+                "automix_style_b": meta_b.automix_style.map(|s| format!("{s:?}")),
+            },
+            "spotify": {
+                "start_a_ms": sp_sa,
+                "dur_a_ms": sp_da,
+                "end_a_ms": sp_sa + sp_da,
+                "start_b_ms": sp_sb,
+                "dur_b_ms": sp_db,
+                "overlap_ms": sp_ovl,
+                "vocal_clash": sp_clash,
+                "fade_a": p.fade_a,
+                "fade_b": p.fade_b,
+            },
+            "ours": our_json,
+        }));
+    }
+
+    if let Some(out_p) = eval_out_path {
+        if let Some(parent) = out_p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(
+            out_p,
+            serde_json::to_string_pretty(&rows_out).expect("serialize eval report"),
+        )
+        .expect("write eval report");
+        println!(
+            "Wrote {} evaluated Auto-Mix pair records to {}",
+            rows_out.len(),
+            out_p.display()
+        );
+    }
+}
+
 struct ObservationRecord<'a> {
     source: &'a str,
     device_desc: &'a str,
@@ -1847,6 +2275,9 @@ async fn main() {
     let mut save_fixtures: Option<PathBuf> = None;
     let mut catalog_dir: Option<PathBuf> = None;
     let mut verify_catalog: Option<PathBuf> = None;
+    let mut eval_automix: Option<PathBuf> = None;
+    let mut meta_cache: Option<PathBuf> = None;
+    let mut eval_out: Option<PathBuf> = None;
     let mut inspect_cluster = false;
     let mut watch_mode = false;
     let mut scan_mode = false;
@@ -1884,6 +2315,18 @@ async fn main() {
                 i += 1;
                 verify_catalog = Some(PathBuf::from(args.get(i).unwrap_or_else(|| usage(bin))));
             }
+            "--eval-automix" => {
+                i += 1;
+                eval_automix = Some(PathBuf::from(args.get(i).unwrap_or_else(|| usage(bin))));
+            }
+            "--meta-cache" => {
+                i += 1;
+                meta_cache = Some(PathBuf::from(args.get(i).unwrap_or_else(|| usage(bin))));
+            }
+            "--eval-out" => {
+                i += 1;
+                eval_out = Some(PathBuf::from(args.get(i).unwrap_or_else(|| usage(bin))));
+            }
             "--cluster" => {
                 inspect_cluster = true;
             }
@@ -1904,6 +2347,18 @@ async fn main() {
 
     if let Some(ref catalog_path) = verify_catalog {
         run_verify_catalog(catalog_path);
+        return;
+    }
+
+    if let Some(ref catalog_path) = eval_automix {
+        run_eval_automix(
+            catalog_path,
+            meta_cache.as_deref(),
+            eval_out.as_deref(),
+            cache_dir.as_deref(),
+            token.as_deref(),
+        )
+        .await;
         return;
     }
 
