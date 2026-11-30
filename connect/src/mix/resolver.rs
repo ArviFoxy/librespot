@@ -15,7 +15,7 @@ use crate::{
         MixConfig, MixMode,
         presets::{
             BuiltinPreset, bipolar_eq_semantics, bipolar_resonance_semantics,
-            curves_for_builtin_preset, curves_from_proto_preset_with_hint,
+            curves_for_builtin_preset_bars, curves_from_proto_preset_with_bars,
         },
     },
     playback::{
@@ -348,12 +348,17 @@ pub fn transition_proto_to_spec(
         BeatmatchPreference::BEATMATCH_PREFERENCE_AUTO => overlap.is_beatmatched,
     };
 
+    let duration_bars = overlap
+        .duration_bars
+        .filter(|&bars| bars > 0)
+        .map(|bars| bars as u32);
+
     let (out_curves, in_curves, handoff_fraction) = proto
         .preset
         .as_ref()
-        .map(|p| curves_from_proto_preset_with_hint(p, want_beatmatch))
+        .map(|p| curves_from_proto_preset_with_bars(p, want_beatmatch, duration_bars))
         .unwrap_or_else(|| {
-            let (o, i) = curves_for_builtin_preset(BuiltinPreset::BassSwap);
+            let (o, i) = curves_for_builtin_preset_bars(BuiltinPreset::BassSwap, duration_bars);
             (o, i, BuiltinPreset::BassSwap.handoff_fraction())
         });
 
@@ -662,6 +667,68 @@ pub fn transition_from_fade_metadata(
         in_curves,
         eq_topology: config.eq_topology,
     })
+}
+
+/// If Connect transfer metadata carries pair-consistent `audio.fade_*_curves` whose timing
+/// matches `proto.overlap` within 50 ms, prefer those transferred curves on `spec` while keeping
+/// the recipe's exact timing, beat count, and `TempoPlan`.
+///
+/// This guarantees exact curve parity with the controlling Spotify client even if a future
+/// mobile release introduces an unmapped preset or style ID, while ignoring stale or
+/// relink-fallback wire metadata whose timing disagrees with the recipe.
+fn apply_matching_transferred_wire_curves(
+    spec: &mut TransitionSpec,
+    proto: &Transition,
+    track_b_uri: &str,
+    meta_a_map: &HashMap<String, String>,
+    meta_b_map: &HashMap<String, String>,
+) -> bool {
+    let Some(overlap) = proto.overlap.as_ref() else {
+        return false;
+    };
+    let Some(wire_start_a_ms) = parse_ms_meta(meta_a_map, "audio.fade_out_start_time") else {
+        return false;
+    };
+    let Some(wire_dur_a_ms) = parse_ms_meta(meta_a_map, "audio.fade_out_duration") else {
+        return false;
+    };
+
+    let recipe_start_a_ms = overlap.start_a_ms.max(0) as u64;
+    let recipe_dur_ms = overlap.duration_ms.max(0) as u64;
+    if wire_start_a_ms.abs_diff(recipe_start_a_ms) > 50
+        || wire_dur_a_ms.abs_diff(recipe_dur_ms) > 50
+    {
+        return false;
+    }
+
+    if let Some(target_uri) = meta_a_map.get("audio.fade_out_uri") {
+        if !target_uri.is_empty() && !track_b_uri.is_empty() && target_uri != track_b_uri {
+            return false;
+        }
+    }
+
+    if let Some(overlap_ms) = parse_ms_meta(meta_b_map, "audio.fade_overlap") {
+        if overlap_ms.abs_diff(wire_dur_a_ms) > 500 {
+            return false;
+        }
+    }
+
+    if let Some(wire_start_b_ms) = parse_ms_meta(meta_b_map, "audio.fade_in_start_time") {
+        let recipe_start_b_ms = overlap.start_b_ms.max(0) as u64;
+        if wire_start_b_ms.abs_diff(recipe_start_b_ms) > 50 {
+            return false;
+        }
+    }
+
+    let wire_out = parse_deck_fade_curves(meta_a_map, "out");
+    let wire_in = parse_deck_fade_curves(meta_b_map, "in");
+    if wire_out.volume.is_none() || wire_in.volume.is_none() {
+        return false;
+    }
+
+    spec.out_curves = wire_out;
+    spec.in_curves = wire_in;
+    true
 }
 
 /// Estimate effective BPM from `AudioAttributes`, `Cuepoints`, or median `BeatGrid` spacing.
@@ -1064,7 +1131,7 @@ pub fn synthesize_auto_transition(
             } else {
                 BuiltinPreset::BassSwap
             };
-            let (out_curves, in_curves) = curves_for_builtin_preset(preset);
+            let (out_curves, in_curves) = curves_for_builtin_preset_bars(preset, Some(bars));
             let dur_sec = f64::from(bars) * sec_per_bar;
             return Some(TransitionSpec {
                 start_a_frame: sec_to_frames(start_a),
@@ -1111,7 +1178,7 @@ pub fn synthesize_auto_transition(
     }
 
     let preset = BuiltinPreset::SimpleFade;
-    let (out_curves, in_curves) = curves_for_builtin_preset(preset);
+    let (out_curves, in_curves) = curves_for_builtin_preset_bars(preset, None);
     Some(TransitionSpec {
         start_a_frame: sec_to_frames(start_a),
         start_b_frame: sec_to_frames(start_b),
@@ -1262,8 +1329,17 @@ impl TransitionResolver {
                     .is_some_and(|ov| !ov.track_a_uri.is_empty() || !ov.track_a_row_id.is_empty())
             }))
         {
-            if let Some(spec) = transition_proto_to_spec(proto, ctx_a, ctx_b, &self.config) {
-                debug!("Resolved user-made transition recipe for <{uri_a}> -> <{uri_b}>");
+            if let Some(mut spec) = transition_proto_to_spec(proto, ctx_a, ctx_b, &self.config) {
+                let merged_wire = apply_matching_transferred_wire_curves(
+                    &mut spec,
+                    proto,
+                    &uri_b,
+                    &req.current_metadata,
+                    &req.next_metadata,
+                );
+                debug!(
+                    "Resolved user-made transition recipe for <{uri_a}> -> <{uri_b}> (wire_curves_merged={merged_wire})"
+                );
                 result.spec = Some(spec);
                 return result;
             }
@@ -1352,10 +1428,7 @@ impl TransitionResolver {
         let mut is_mixed = explicit_enabled;
         if let Ok(entries) = session
             .spclient()
-            .get_extended_metadata_entries([(
-                req.context_uri.as_str(),
-                [ExtensionKind::MIX_STATE],
-            )])
+            .get_extended_metadata_entries([(req.context_uri.as_str(), [ExtensionKind::MIX_STATE])])
             .await
         {
             for entry in entries {
@@ -2373,5 +2446,93 @@ mod tests {
             fade_spec.tempo.is_none(),
             "equal-duration fade between different BPMs must not force beatmatching"
         );
+    }
+
+    #[test]
+    fn matching_transferred_wire_curves_merge_onto_recipe_and_reject_mismatched_timing() {
+        use crate::playback::mix::curve::eval_curves;
+        use crate::protocol::transition::Preset;
+
+        let cfg = MixConfig::default();
+        let meta = TrackMixMetadata::default();
+        let proto = Transition {
+            overlap: MessageField::some(Overlap {
+                track_a_uri: "spotify:track:a1".to_string(),
+                track_b_uri: "spotify:track:b1".to_string(),
+                start_a_ms: 170_000,
+                start_b_ms: 4_000,
+                duration_ms: 15_000,
+                duration_bars: Some(8),
+                is_beatmatched: true,
+                bpm_a: 128.0,
+                bpm_b: 128.0,
+                ..Default::default()
+            }),
+            preset: MessageField::some(Preset {
+                id: 999, // hypothetical future unmapped preset
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut spec = transition_proto_to_spec(
+            &proto,
+            TrackTransitionContext {
+                track_uri: "spotify:track:a1",
+                row_uid: "",
+                meta: &meta,
+            },
+            TrackTransitionContext {
+                track_uri: "spotify:track:b1",
+                row_uid: "",
+                meta: &meta,
+            },
+            &cfg,
+        )
+        .unwrap();
+
+        let mut map_a = HashMap::new();
+        map_a.insert(
+            "audio.fade_out_start_time".to_string(),
+            "170000".to_string(),
+        );
+        map_a.insert("audio.fade_out_duration".to_string(), "15000".to_string());
+        map_a.insert(
+            "audio.fade_out_curves".to_string(),
+            r#"[{"start_point":0,"end_point":1,"fade_curve":[{"x":0,"y":1},{"x":1,"y":0}]}]"#
+                .to_string(),
+        );
+        let mut map_b = HashMap::new();
+        map_b.insert("audio.fade_in_start_time".to_string(), "4000".to_string());
+        map_b.insert("audio.fade_overlap".to_string(), "15000".to_string());
+        map_b.insert(
+            "audio.fade_in_curves".to_string(),
+            r#"[{"start_point":0,"end_point":1,"fade_curve":[{"x":0,"y":0},{"x":1,"y":1}]}]"#
+                .to_string(),
+        );
+
+        assert!(apply_matching_transferred_wire_curves(
+            &mut spec,
+            &proto,
+            "spotify:track:b1",
+            &map_a,
+            &map_b
+        ));
+        // Merged linear curve evaluates to 0.5 at midpoint while keeping recipe TempoPlan.
+        assert!(
+            (eval_curves(spec.out_curves.volume.as_ref().unwrap(), 0.5).unwrap() - 0.5).abs()
+                < 1e-6
+        );
+        assert!(spec.tempo.as_ref().unwrap().beatmatched);
+        assert_eq!(spec.duration_beats, Some(32.0));
+
+        // Mismatched duration (e.g. relink fallback) must NOT merge.
+        map_a.insert("audio.fade_out_duration".to_string(), "7500".to_string());
+        assert!(!apply_matching_transferred_wire_curves(
+            &mut spec,
+            &proto,
+            "spotify:track:b1",
+            &map_a,
+            &map_b
+        ));
     }
 }

@@ -652,7 +652,7 @@ fn compare_preset_to_wire(
 ) -> BTreeMap<String, String> {
     use librespot::{
         connect::mix::{
-            presets::curves_from_proto_preset_with_hint, resolver::parse_fade_json_curves,
+            presets::curves_from_proto_preset_with_bars, resolver::parse_fade_json_curves,
         },
         playback::mix::{AutomationCurves, curve::eval_curves},
     };
@@ -665,7 +665,13 @@ fn compare_preset_to_wire(
         .overlap
         .as_ref()
         .is_some_and(|o| o.is_beatmatched);
-    let (local_out, local_in, _) = curves_from_proto_preset_with_hint(preset, is_bm);
+    let duration_bars = transition
+        .overlap
+        .as_ref()
+        .and_then(|o| o.duration_bars)
+        .filter(|&b| b > 0)
+        .map(|b| b as u32);
+    let (local_out, local_in, _) = curves_from_proto_preset_with_bars(preset, is_bm, duration_bars);
 
     let compare_lane = |name: &str,
                         local: Option<&AutomationCurves>,
@@ -675,13 +681,14 @@ fn compare_preset_to_wire(
         match (local, wire.as_ref()) {
             (Some(l), Some(w)) => {
                 let mut max_diff = 0.0_f64;
-                for i in 0..=100 {
-                    let u = i as f64 / 100.0;
+                // Sample densely across [0, 1] including micro-fade & 1/16-bar swap boundaries.
+                for i in 0..=4096 {
+                    let u = i as f64 / 4096.0;
                     if let (Some(lv), Some(wv)) = (eval_curves(l, u), eval_curves(w, u)) {
                         max_diff = max_diff.max((lv - wv).abs());
                     }
                 }
-                out.insert(name.to_string(), format!("{max_diff:.4}"));
+                out.insert(name.to_string(), format!("{max_diff:.6}"));
             }
             (None, Some(_)) => {
                 out.insert(name.to_string(), "wire_only".to_string());
@@ -775,6 +782,124 @@ fn compare_preset_to_wire(
     _fade_b: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
     BTreeMap::new()
+}
+
+fn run_verify_catalog(path: &Path) {
+    let file = fs::File::open(path).unwrap_or_else(|e| {
+        eprintln!("Failed to open {}: {e}", path.display());
+        exit(1);
+    });
+    let mut total = 0usize;
+    let mut exact = 0usize;
+    let mut fallback = 0usize;
+    let mut exact_zero = 0usize;
+    let mut mismatches: Vec<String> = Vec::new();
+    let mut worst_by_lane: BTreeMap<String, f64> = BTreeMap::new();
+
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        total += 1;
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if !v
+            .get("has_wire_curves")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Some(b64) = v.get("recipe_b64").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Ok(bytes) = BASE64.decode(b64.as_bytes()) else {
+            continue;
+        };
+        let Ok(transition) = Transition::parse_from_bytes(&bytes) else {
+            continue;
+        };
+        let Some(ov) = transition.overlap.as_ref() else {
+            continue;
+        };
+        let to_map = |field: &str| -> BTreeMap<String, String> {
+            v.get(field)
+                .and_then(serde_json::Value::as_object)
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, val)| val.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let fade_a = to_map("fade_a");
+        let fade_b = to_map("fade_b");
+        let w_sa = fade_a
+            .get("audio.fade_out_start_time")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(-1);
+        let w_dur = fade_a
+            .get("audio.fade_out_duration")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(-1);
+        if (w_sa - i64::from(ov.start_a_ms)).abs() > 50
+            || (w_dur - i64::from(ov.duration_ms)).abs() > 50
+        {
+            fallback += 1;
+            continue;
+        }
+        exact += 1;
+        let diffs = compare_preset_to_wire(&transition, &fade_a, &fade_b);
+        let mut bad = Vec::new();
+        for (lane, val) in &diffs {
+            match val.parse::<f64>() {
+                Ok(d) => {
+                    let entry = worst_by_lane.entry(lane.clone()).or_insert(0.0);
+                    *entry = entry.max(d);
+                    if d > 1e-4 {
+                        bad.push(format!("{lane}={val}"));
+                    }
+                }
+                Err(_) => {
+                    bad.push(format!("{lane}={val}"));
+                }
+            }
+        }
+        if bad.is_empty() {
+            exact_zero += 1;
+        } else {
+            let ta = v
+                .get("track_a")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let tb = v
+                .get("track_b")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let sig = v
+                .get("recipe")
+                .and_then(|r| r.get("sig"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            mismatches.push(format!("{ta} -> {tb} | {sig} | {}", bad.join(", ")));
+        }
+    }
+
+    println!("Catalog verification: {}", path.display());
+    println!(
+        "  total_rows={total} exact_timing_pairs={exact} client_fallbacks={fallback} zero_diff={exact_zero}/{exact}"
+    );
+    println!("  worst_max_diff_by_lane:");
+    for (lane, d) in &worst_by_lane {
+        println!("    {lane:14}: {d:.6}");
+    }
+    if !mismatches.is_empty() {
+        println!("  mismatches ({}):", mismatches.len());
+        for m in &mismatches {
+            println!("    {m}");
+        }
+    }
 }
 
 struct ObservationRecord<'a> {
@@ -1592,6 +1717,7 @@ async fn main() {
     let mut token: Option<String> = None;
     let mut save_fixtures: Option<PathBuf> = None;
     let mut catalog_dir: Option<PathBuf> = None;
+    let mut verify_catalog: Option<PathBuf> = None;
     let mut inspect_cluster = false;
     let mut watch_mode = false;
     let mut scan_mode = false;
@@ -1625,6 +1751,10 @@ async fn main() {
                 i += 1;
                 catalog_dir = Some(PathBuf::from(args.get(i).unwrap_or_else(|| usage(bin))));
             }
+            "--verify-catalog" => {
+                i += 1;
+                verify_catalog = Some(PathBuf::from(args.get(i).unwrap_or_else(|| usage(bin))));
+            }
             "--cluster" => {
                 inspect_cluster = true;
             }
@@ -1641,6 +1771,11 @@ async fn main() {
             _ => usage(bin),
         }
         i += 1;
+    }
+
+    if let Some(ref catalog_path) = verify_catalog {
+        run_verify_catalog(catalog_path);
+        return;
     }
 
     if !inspect_cluster && !watch_mode && playlist_args.is_empty() {
