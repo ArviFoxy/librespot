@@ -1812,6 +1812,7 @@ dependencies = [
  "librespot-playback",
  "librespot-protocol",
  "log",
+ "protobuf",
  "sha1",
  "sysinfo",
  "thiserror 2.0.17",

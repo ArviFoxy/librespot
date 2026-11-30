@@ -148,6 +148,11 @@ name = "librespot"
 path = "src/main.rs"
 doc = false
 
+[[example]]
+name = "render_transition"
+path = "examples/render_transition.rs"
+required-features = ["mix-transitions"]
+
 [workspace.dependencies]
 librespot-audio = { version = "0.8.0", path = "audio", default-features = false }
 librespot-connect = { version = "0.8.0", path = "connect", default-features = false }
@@ -188,6 +193,9 @@ tokio = { version = "1", features = [
     "process",
 ] }
 url = "2.2"
+
+[dev-dependencies]
+protobuf = "3"
 
 [package.metadata.deb]
 maintainer = "Librespot Organization <noreply@github.com>"
