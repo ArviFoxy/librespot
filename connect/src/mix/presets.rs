@@ -14,12 +14,13 @@
 
 use crate::{
     playback::mix::{
-        AutomationCurve, AutomationCurves, CurveInterpolation, CurvePoint, DeckCurves, FilterMode,
-        InterpolationSegment, SegmentEasing, SegmentInterpolation, SpecialCase, SpecialResult,
-        SpecialRole, ValueMapping, ValueSemantics, ValueUnit,
+        AutomationCurve, AutomationCurves, CurveInterpolation, CurvePoint, DeckCurves, EchoCurves,
+        FilterMode, InterpolationSegment, ReverbCurves, SegmentEasing, SegmentInterpolation,
+        SpecialCase, SpecialResult, SpecialRole, ValueMapping, ValueSemantics, ValueUnit,
     },
     protocol::transition::{
-        AutomationCurves as ProtoCurves, EqCurveOverrides, FilterCurveOverrides, Preset, PresetType,
+        AutomationCurves as ProtoCurves, EqCurveOverrides, FilterCurveOverrides, FxCurveOverrides,
+        Preset, PresetType,
     },
 };
 
@@ -28,6 +29,13 @@ const DEFAULT_NON_BEATMATCHED_BARS: f64 = 2.0;
 
 /// Default bar count used by bar-agnostic built-in preset helpers (e.g. Auto DJ / CLI).
 const DEFAULT_BUILTIN_BARS: u32 = 8;
+
+/// Fallback BPM used for beat-synced Echo/Roll timing when neither `Overlap` nor track analysis
+/// provides a valid tempo.
+const DEFAULT_FX_BPM: f64 = 120.0;
+
+/// Upper bound in milliseconds for physical time-parameter curves (`echo_delay_time`, `reverb_decay_time`, `roll_time`).
+const MAX_TIME_PARAM_MS: f64 = 30_000.0;
 
 /// Well-known built-in clean-room Mix presets (used by Auto DJ and offline CLI tooling).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,10 +63,10 @@ impl BuiltinPreset {
             1 => Some(Self::SimpleFade),
             2 => Some(Self::EqSwap),
             3 => Some(Self::BassSwapEnd),
-            4 | 5 | 8 | 9 | 10 => Some(Self::BassSwapHpFilterIn),
+            4 | 5 | 8..=10 => Some(Self::BassSwapHpFilterIn),
             7 => Some(Self::BassSwap),
             11 => Some(Self::SimpleCut),
-            17 | 18 | 19 => Some(Self::BassSwapLpFilterIn),
+            17..=19 => Some(Self::BassSwapLpFilterIn),
             _ => None,
         }
     }
@@ -198,6 +206,17 @@ pub fn curves_from_proto_preset_with_bars(
     is_beatmatched: bool,
     duration_bars: Option<u32>,
 ) -> (DeckCurves, DeckCurves, f64) {
+    curves_from_proto_preset_with_context(preset, is_beatmatched, duration_bars, None)
+}
+
+/// Full recipe preset expansion including `duration_bars` ramp scaling and effective `bpm_a`
+/// for beat-synced Echo (`fx_style = 7, 11`) and Loop/Roll (`looping_style = 2, 4`) timing.
+pub fn curves_from_proto_preset_with_context(
+    preset: &Preset,
+    is_beatmatched: bool,
+    duration_bars: Option<u32>,
+    bpm_a: Option<f64>,
+) -> (DeckCurves, DeckCurves, f64) {
     let bars = effective_bars(duration_bars);
     let (base_vol, base_eq, base_flt) = preset_default_styles(preset.id).unwrap_or_else(|| {
         if preset.id > 0 {
@@ -239,22 +258,23 @@ pub fn curves_from_proto_preset_with_bars(
 
     let (mut out, mut inc) = curves_for_styles(vol_style, eq_style, flt_style, bars);
 
-    if let Some(fx_style) = preset.fx_style_override.as_ref() {
-        if fx_style.id != 0 {
-            debug!(
-                "Mix recipe carries fx_style_override={} (preset={})",
-                fx_style.id, preset.id
-            );
-        }
-    }
+    let eff_bpm_a = bpm_a
+        .filter(|&b| b.is_finite() && (20.0..=300.0).contains(&b))
+        .unwrap_or(DEFAULT_FX_BPM);
+
+    apply_fx_and_overrides(
+        preset.fx_style_override.as_ref().map(|s| s.id),
+        preset.fx_out_curve_overrides.as_ref(),
+        preset.fx_in_curve_overrides.as_ref(),
+        eff_bpm_a,
+        &mut out,
+        &mut inc,
+    );
+
     if let Some(loop_style) = preset.looping_style_override.as_ref() {
-        if loop_style.id != 0 {
-            debug!(
-                "Mix recipe carries looping_style_override={} (preset={})",
-                loop_style.id, preset.id
-            );
-        }
+        apply_looping_style(loop_style.id, eff_bpm_a, &mut out);
     }
+
     if let Some(jog_style) = preset.jogwheel_style_override.as_ref() {
         if jog_style.id != 0 {
             warn!(
@@ -327,6 +347,147 @@ fn unit_curves(curves: Vec<AutomationCurve>) -> AutomationCurves {
         minimum: 0.0,
         maximum: 1.0,
     }
+}
+
+fn bounded_curves(curves: Vec<AutomationCurve>, minimum: f64, maximum: f64) -> AutomationCurves {
+    AutomationCurves {
+        curves,
+        minimum,
+        maximum,
+    }
+}
+
+fn default_reverb_curves(dry_wet: AutomationCurves) -> ReverbCurves {
+    ReverbCurves {
+        brightness: Some(unit_curves(vec![const_seg(0.0, 1.0, 0.6928)])),
+        damping: Some(unit_curves(vec![const_seg(0.0, 1.0, 0.1)])),
+        decay_time_ms: Some(bounded_curves(
+            vec![const_seg(0.0, 1.0, 7_260.0)],
+            0.0,
+            MAX_TIME_PARAM_MS,
+        )),
+        dry_wet: Some(dry_wet),
+        room_size: Some(unit_curves(vec![const_seg(0.0, 1.0, 0.5)])),
+        send_level: Some(unit_curves(vec![const_seg(0.0, 1.0, 1.0)])),
+    }
+}
+
+fn default_echo_curves(delay_ms: f64, dry_wet: AutomationCurves) -> EchoCurves {
+    EchoCurves {
+        delay_time_ms: Some(bounded_curves(
+            vec![const_seg(0.0, 1.0, delay_ms)],
+            0.0,
+            MAX_TIME_PARAM_MS,
+        )),
+        dry_wet: Some(dry_wet),
+        feedback: Some(unit_curves(vec![const_seg(0.0, 1.0, 0.67)])),
+        send_level: Some(unit_curves(vec![const_seg(0.0, 1.0, 1.0)])),
+    }
+}
+
+fn non_empty_proto_curves(proto: Option<&ProtoCurves>) -> Option<AutomationCurves> {
+    let p = proto?;
+    let c = convert_proto_curves(p);
+    (!c.curves.is_empty()).then_some(c)
+}
+
+fn apply_fx_and_overrides(
+    fx_style: Option<i32>,
+    fx_out: Option<&FxCurveOverrides>,
+    fx_in: Option<&FxCurveOverrides>,
+    bpm_a: f64,
+    out: &mut DeckCurves,
+    inc: &mut DeckCurves,
+) {
+    let beat_ms = 60_000.0 / bpm_a;
+    let out_echo_dw = fx_out.and_then(|o| non_empty_proto_curves(o.echo_dry_wet.as_ref()));
+    let out_reverb_dw = fx_out.and_then(|o| non_empty_proto_curves(o.reverb_dry_wet.as_ref()));
+    let in_echo_dw = fx_in.and_then(|o| non_empty_proto_curves(o.echo_dry_wet.as_ref()));
+    let in_reverb_dw = fx_in.and_then(|o| non_empty_proto_curves(o.reverb_dry_wet.as_ref()));
+
+    match fx_style {
+        Some(0) => {
+            out.echo = None;
+            out.reverb = None;
+        }
+        // 3: Reverb Out
+        Some(3) => {
+            let dw = out_reverb_dw.clone().unwrap_or_else(|| {
+                unit_curves(vec![
+                    const_seg(0.0, 0.75, 0.0),
+                    linear_seg(0.75, 1.0, 0.0, 0.35),
+                ])
+            });
+            out.reverb = Some(default_reverb_curves(dw));
+        }
+        // 7: 3/4-beat (dotted eighth) Echo Out
+        Some(7) => {
+            let dw = out_echo_dw.clone().unwrap_or_else(|| {
+                unit_curves(vec![
+                    const_seg(0.0, 0.875, 0.0),
+                    linear_seg(0.875, 1.0, 0.0, 0.35),
+                ])
+            });
+            out.echo = Some(default_echo_curves(0.75 * beat_ms, dw));
+        }
+        // 11: 1-beat (quarter note) Echo Out
+        Some(11) => {
+            let dw = out_echo_dw.clone().unwrap_or_else(|| {
+                unit_curves(vec![
+                    const_seg(0.0, 0.875, 0.0),
+                    linear_seg(0.875, 1.0, 0.0, 0.35),
+                ])
+            });
+            out.echo = Some(default_echo_curves(beat_ms, dw));
+        }
+        Some(other) => {
+            warn!("Unmapped Spotify Mix fx_style_override={other}");
+        }
+        None => {}
+    }
+
+    // Apply explicit curve overrides even if `fx_style_override` was omitted or unmapped.
+    if let Some(dw) = out_reverb_dw {
+        if let Some(rev) = out.reverb.as_mut() {
+            rev.dry_wet = Some(dw);
+        } else {
+            out.reverb = Some(default_reverb_curves(dw));
+        }
+    }
+    if let Some(dw) = out_echo_dw {
+        if let Some(echo) = out.echo.as_mut() {
+            echo.dry_wet = Some(dw);
+        } else {
+            out.echo = Some(default_echo_curves(beat_ms, dw));
+        }
+    }
+    if let Some(dw) = in_reverb_dw {
+        inc.reverb = Some(default_reverb_curves(dw));
+    }
+    if let Some(dw) = in_echo_dw {
+        inc.echo = Some(default_echo_curves(beat_ms, dw));
+    }
+}
+
+fn apply_looping_style(style_id: i32, bpm_a: f64, out: &mut DeckCurves) {
+    let beat_ms = 60_000.0 / bpm_a;
+    let roll_beats = match style_id {
+        0 => {
+            out.roll_time_ms = None;
+            return;
+        }
+        2 => 4.0,  // 1-bar loop/roll
+        4 => 16.0, // 4-bar loop/roll
+        other => {
+            warn!("Unmapped Spotify Mix looping_style_override={other}");
+            return;
+        }
+    };
+    out.roll_time_ms = Some(bounded_curves(
+        vec![const_seg(0.0, 1.0, roll_beats * beat_ms)],
+        0.0,
+        MAX_TIME_PARAM_MS,
+    ));
 }
 
 fn const_seg(start: f64, end: f64, y: f64) -> AutomationCurve {
@@ -1528,6 +1689,113 @@ mod tests {
         assert!(
             out_db.eq_low.is_none(),
             "bipolar base eq_low must be cleared when switching to Decibels override"
+        );
+    }
+
+    #[test]
+    fn fx_reverb_echo_and_looping_styles_expand_to_exact_bpm_locked_curves() {
+        use crate::protocol::transition::{FxStyle, LoopingStyle};
+
+        // Reverb out (fx=3) + 4-bar roll (loop=4) at 125 BPM -> 7680 ms roll, 7260 ms decay.
+        let p_rev = Preset {
+            id: 3,
+            fx_style_override: MessageField::some(FxStyle {
+                id: 3,
+                ..Default::default()
+            }),
+            looping_style_override: MessageField::some(LoopingStyle {
+                id: 4,
+                ..Default::default()
+            }),
+            fx_out_curve_overrides: MessageField::some(FxCurveOverrides {
+                reverb_dry_wet: MessageField::some(ProtoCurves {
+                    curves: vec![ProtoCurve {
+                        points: vec![
+                            ProtoPoint {
+                                x: 0.0,
+                                y: 0.0,
+                                ..Default::default()
+                            },
+                            ProtoPoint {
+                                x: 1.0,
+                                y: 0.51,
+                                ..Default::default()
+                            },
+                        ],
+                        start: 0.9,
+                        end: 1.0,
+                        ..Default::default()
+                    }],
+                    minimum: 0.0,
+                    maximum: 1.0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (out, inc, _) =
+            curves_from_proto_preset_with_context(&p_rev, true, Some(16), Some(125.0));
+        let rev = out.reverb.as_ref().expect("reverb curves expected");
+        assert!(
+            (eval_curves(rev.brightness.as_ref().unwrap(), 0.5).unwrap() - 0.6928).abs() < 1e-6
+        );
+        assert!((eval_curves(rev.damping.as_ref().unwrap(), 0.5).unwrap() - 0.1).abs() < 1e-6);
+        assert!(
+            (eval_curves(rev.decay_time_ms.as_ref().unwrap(), 0.5).unwrap() - 7260.0).abs() < 1e-6
+        );
+        assert!((eval_curves(rev.room_size.as_ref().unwrap(), 0.5).unwrap() - 0.5).abs() < 1e-6);
+        assert!((eval_curves(rev.send_level.as_ref().unwrap(), 0.5).unwrap() - 1.0).abs() < 1e-6);
+        assert!((eval_curves(rev.dry_wet.as_ref().unwrap(), 1.0).unwrap() - 0.51).abs() < 1e-6);
+        assert!(
+            (eval_curves(out.roll_time_ms.as_ref().unwrap(), 0.5).unwrap() - 7680.0).abs() < 1e-6
+        );
+        assert!(inc.reverb.is_none());
+        assert!(inc.roll_time_ms.is_none());
+
+        // Echo out: fx=7 (3/4 beat @ 130 BPM = 346.1538 ms) and fx=11 (1 beat @ 128 BPM = 468.75 ms).
+        let p_echo7 = Preset {
+            id: 18,
+            fx_style_override: MessageField::some(FxStyle {
+                id: 7,
+                ..Default::default()
+            }),
+            looping_style_override: MessageField::some(LoopingStyle {
+                id: 2, // 1 bar = 4 beats
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (out7, _, _) =
+            curves_from_proto_preset_with_context(&p_echo7, true, Some(16), Some(130.0));
+        let e7 = out7.echo.as_ref().unwrap();
+        assert!(
+            (eval_curves(e7.delay_time_ms.as_ref().unwrap(), 0.5).unwrap()
+                - (0.75 * 60_000.0 / 130.0))
+                .abs()
+                < 1e-6
+        );
+        assert!((eval_curves(e7.feedback.as_ref().unwrap(), 0.5).unwrap() - 0.67).abs() < 1e-6);
+        assert!(
+            (eval_curves(out7.roll_time_ms.as_ref().unwrap(), 0.5).unwrap()
+                - (4.0 * 60_000.0 / 130.0))
+                .abs()
+                < 1e-6
+        );
+
+        let p_echo11 = Preset {
+            id: 5,
+            fx_style_override: MessageField::some(FxStyle {
+                id: 11,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (out11, _, _) =
+            curves_from_proto_preset_with_context(&p_echo11, true, Some(16), Some(128.0));
+        let e11 = out11.echo.as_ref().unwrap();
+        assert!(
+            (eval_curves(e11.delay_time_ms.as_ref().unwrap(), 0.5).unwrap() - 468.75).abs() < 1e-6
         );
     }
 }

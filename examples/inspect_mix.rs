@@ -48,6 +48,17 @@ const KNOWN_FADE_KEYS: &[&str] = &[
     "audio.fade_out_eq_high_gain_curves",
     "audio.fade_out_filter_cutoff_curves",
     "audio.fade_out_filter_resonance_curves",
+    "audio.fade_out_echo_delay_time_curves",
+    "audio.fade_out_echo_dry_wet_curves",
+    "audio.fade_out_echo_feedback_curves",
+    "audio.fade_out_echo_send_level_curves",
+    "audio.fade_out_reverb_brightness_curves",
+    "audio.fade_out_reverb_damping_curves",
+    "audio.fade_out_reverb_decay_time_curves",
+    "audio.fade_out_reverb_dry_wet_curves",
+    "audio.fade_out_reverb_room_size_curves",
+    "audio.fade_out_reverb_send_level_curves",
+    "audio.fade_out_roll_time_curves",
     "audio.fade_in_start_time",
     "audio.fade_in_duration",
     "audio.fade_in_curves",
@@ -652,7 +663,8 @@ fn compare_preset_to_wire(
 ) -> BTreeMap<String, String> {
     use librespot::{
         connect::mix::{
-            presets::curves_from_proto_preset_with_bars, resolver::parse_fade_json_curves,
+            presets::curves_from_proto_preset_with_context,
+            resolver::{parse_fade_json_curves, parse_fade_json_curves_bounded},
         },
         playback::mix::{AutomationCurves, curve::eval_curves},
     };
@@ -671,13 +683,38 @@ fn compare_preset_to_wire(
         .and_then(|o| o.duration_bars)
         .filter(|&b| b > 0)
         .map(|b| b as u32);
-    let (local_out, local_in, _) = curves_from_proto_preset_with_bars(preset, is_bm, duration_bars);
+    let bpm_a = transition.overlap.as_ref().and_then(|ov| {
+        if ov.bpm_a > 20.0 {
+            let mut s = 1.0_f64;
+            if let Some(sp) = ov.speed_a {
+                let sp = f64::from(sp);
+                if sp.is_finite() && (0.5..=2.0).contains(&sp) {
+                    s *= sp;
+                }
+            }
+            if ov.item_speed_a.is_finite() && (0.5..=2.0).contains(&ov.item_speed_a) {
+                s *= ov.item_speed_a;
+            }
+            Some(f64::from(ov.bpm_a) * s)
+        } else {
+            None
+        }
+    });
+    let (local_out, local_in, _) =
+        curves_from_proto_preset_with_context(preset, is_bm, duration_bars, bpm_a);
 
-    let compare_lane = |name: &str,
-                        local: Option<&AutomationCurves>,
-                        wire_raw: Option<&String>,
-                        out: &mut BTreeMap<String, String>| {
-        let wire = wire_raw.and_then(|s| parse_fade_json_curves(s));
+    let compare_lane_bounded = |name: &str,
+                                local: Option<&AutomationCurves>,
+                                wire_raw: Option<&String>,
+                                max_bound: f64,
+                                out: &mut BTreeMap<String, String>| {
+        let wire = wire_raw.and_then(|s| {
+            if max_bound > 1.0 {
+                parse_fade_json_curves_bounded(s, 0.0, max_bound)
+            } else {
+                parse_fade_json_curves(s)
+            }
+        });
         match (local, wire.as_ref()) {
             (Some(l), Some(w)) => {
                 let mut max_diff = 0.0_f64;
@@ -685,7 +722,12 @@ fn compare_preset_to_wire(
                 for i in 0..=4096 {
                     let u = i as f64 / 4096.0;
                     if let (Some(lv), Some(wv)) = (eval_curves(l, u), eval_curves(w, u)) {
-                        max_diff = max_diff.max((lv - wv).abs());
+                        let d = if max_bound > 1.0 {
+                            (lv - wv).abs() / wv.abs().max(1.0)
+                        } else {
+                            (lv - wv).abs()
+                        };
+                        max_diff = max_diff.max(d);
                     }
                 }
                 out.insert(name.to_string(), format!("{max_diff:.6}"));
@@ -698,6 +740,12 @@ fn compare_preset_to_wire(
             }
             (None, None) => {}
         }
+    };
+    let compare_lane = |name: &str,
+                        local: Option<&AutomationCurves>,
+                        wire_raw: Option<&String>,
+                        out: &mut BTreeMap<String, String>| {
+        compare_lane_bounded(name, local, wire_raw, 1.0, out);
     };
 
     compare_lane(
@@ -770,6 +818,87 @@ fn compare_preset_to_wire(
         "flt_res_in",
         local_in.filter_resonance.as_ref(),
         fade_b.get("audio.fade_in_filter_resonance_curves"),
+        &mut diffs,
+    );
+    compare_lane_bounded(
+        "echo_delay_out",
+        local_out
+            .echo
+            .as_ref()
+            .and_then(|e| e.delay_time_ms.as_ref()),
+        fade_a.get("audio.fade_out_echo_delay_time_curves"),
+        30_000.0,
+        &mut diffs,
+    );
+    compare_lane(
+        "echo_dw_out",
+        local_out.echo.as_ref().and_then(|e| e.dry_wet.as_ref()),
+        fade_a.get("audio.fade_out_echo_dry_wet_curves"),
+        &mut diffs,
+    );
+    compare_lane(
+        "echo_fb_out",
+        local_out.echo.as_ref().and_then(|e| e.feedback.as_ref()),
+        fade_a.get("audio.fade_out_echo_feedback_curves"),
+        &mut diffs,
+    );
+    compare_lane(
+        "echo_send_out",
+        local_out.echo.as_ref().and_then(|e| e.send_level.as_ref()),
+        fade_a.get("audio.fade_out_echo_send_level_curves"),
+        &mut diffs,
+    );
+    compare_lane(
+        "rev_bright_out",
+        local_out
+            .reverb
+            .as_ref()
+            .and_then(|r| r.brightness.as_ref()),
+        fade_a.get("audio.fade_out_reverb_brightness_curves"),
+        &mut diffs,
+    );
+    compare_lane(
+        "rev_damp_out",
+        local_out.reverb.as_ref().and_then(|r| r.damping.as_ref()),
+        fade_a.get("audio.fade_out_reverb_damping_curves"),
+        &mut diffs,
+    );
+    compare_lane_bounded(
+        "rev_decay_out",
+        local_out
+            .reverb
+            .as_ref()
+            .and_then(|r| r.decay_time_ms.as_ref()),
+        fade_a.get("audio.fade_out_reverb_decay_time_curves"),
+        30_000.0,
+        &mut diffs,
+    );
+    compare_lane(
+        "rev_dw_out",
+        local_out.reverb.as_ref().and_then(|r| r.dry_wet.as_ref()),
+        fade_a.get("audio.fade_out_reverb_dry_wet_curves"),
+        &mut diffs,
+    );
+    compare_lane(
+        "rev_room_out",
+        local_out.reverb.as_ref().and_then(|r| r.room_size.as_ref()),
+        fade_a.get("audio.fade_out_reverb_room_size_curves"),
+        &mut diffs,
+    );
+    compare_lane(
+        "rev_send_out",
+        local_out
+            .reverb
+            .as_ref()
+            .and_then(|r| r.send_level.as_ref()),
+        fade_a.get("audio.fade_out_reverb_send_level_curves"),
+        &mut diffs,
+    );
+    compare_lane_bounded(
+        "roll_time_out",
+        local_out.roll_time_ms.as_ref(),
+        fade_a.get("audio.fade_out_roll_time_curves"),
+        30_000.0,
         &mut diffs,
     );
     diffs

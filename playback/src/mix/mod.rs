@@ -10,6 +10,7 @@ pub mod curve;
 pub(crate) mod driver;
 pub mod engine;
 pub mod filters;
+pub mod fx;
 pub mod spec;
 pub mod stretch;
 
@@ -19,7 +20,7 @@ pub(crate) use driver::{
 pub use engine::TransitionProcessor;
 pub use spec::{
     AutomationCurve, AutomationCurves, BeatGrid, BeatMarker, CurveInterpolation, CurvePoint,
-    DeckCurves, EqTopology, FilterMode, InterpolationSegment, SegmentEasing, SegmentInterpolation,
-    SpecialCase, SpecialResult, SpecialRole, TempoPlan, TimeStretchMode, TransitionSpec,
-    ValueMapping, ValueSemantics, ValueUnit,
+    DeckCurves, EchoCurves, EqTopology, FilterMode, InterpolationSegment, ReverbCurves,
+    SegmentEasing, SegmentInterpolation, SpecialCase, SpecialResult, SpecialRole, TempoPlan,
+    TimeStretchMode, TransitionSpec, ValueMapping, ValueSemantics, ValueUnit,
 };

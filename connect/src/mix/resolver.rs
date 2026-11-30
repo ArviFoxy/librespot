@@ -15,15 +15,15 @@ use crate::{
         MixConfig, MixMode,
         presets::{
             BuiltinPreset, bipolar_eq_semantics, bipolar_resonance_semantics,
-            curves_for_builtin_preset_bars, curves_from_proto_preset_with_bars,
+            curves_for_builtin_preset_bars, curves_from_proto_preset_with_context,
         },
     },
     playback::{
         SAMPLE_RATE,
         mix::{
             AutomationCurve, AutomationCurves, BeatGrid, BeatMarker, CurveInterpolation,
-            CurvePoint, DeckCurves, TempoPlan, TimeStretchMode, TransitionSpec,
-            beat_clock::fold_bpm_octave,
+            CurvePoint, DeckCurves, EchoCurves, ReverbCurves, TempoPlan, TimeStretchMode,
+            TransitionSpec, beat_clock::fold_bpm_octave,
         },
     },
     protocol::{
@@ -353,15 +353,6 @@ pub fn transition_proto_to_spec(
         .filter(|&bars| bars > 0)
         .map(|bars| bars as u32);
 
-    let (out_curves, in_curves, handoff_fraction) = proto
-        .preset
-        .as_ref()
-        .map(|p| curves_from_proto_preset_with_bars(p, want_beatmatch, duration_bars))
-        .unwrap_or_else(|| {
-            let (o, i) = curves_for_builtin_preset_bars(BuiltinPreset::BassSwap, duration_bars);
-            (o, i, BuiltinPreset::BassSwap.handoff_fraction())
-        });
-
     let scale_bpm = |raw: f64, speed_opt: Option<f32>, item_speed: f64| -> f64 {
         let mut s = 1.0;
         if let Some(sp) = speed_opt {
@@ -394,6 +385,15 @@ pub fn transition_proto_to_spec(
     } else {
         meta_b.bpm
     };
+
+    let (out_curves, in_curves, handoff_fraction) = proto
+        .preset
+        .as_ref()
+        .map(|p| curves_from_proto_preset_with_context(p, want_beatmatch, duration_bars, bpm_a))
+        .unwrap_or_else(|| {
+            let (o, i) = curves_for_builtin_preset_bars(BuiltinPreset::BassSwap, duration_bars);
+            (o, i, BuiltinPreset::BassSwap.handoff_fraction())
+        });
 
     let beats_per_bar = meta_a
         .beats
@@ -437,12 +437,23 @@ pub fn transition_proto_to_spec(
     })
 }
 
-/// Parse Spotify's `audio.fade_*` JSON curve array into protocol-agnostic [`AutomationCurves`].
+/// Parse Spotify's `audio.fade_*` JSON curve array into protocol-agnostic [`AutomationCurves`]
+/// bounded to `[0.0, 1.0]`.
 ///
 /// Expected schema (as transferred on `ProvidedTrack.metadata`):
 /// `[{"start_point": 0.0, "end_point": 0.5, "fade_curve": [{"x": 0.0, "y": 1.0}, ...]}, ...]`.
 /// Two-point segments are piecewise linear; 4-point (and `3k + 1`-point) segments are cubic Bézier.
 pub fn parse_fade_json_curves(raw_json: &str) -> Option<AutomationCurves> {
+    parse_fade_json_curves_bounded(raw_json, 0.0, 1.0)
+}
+
+/// Like [`parse_fade_json_curves`], with explicit `[minimum, maximum]` evaluation bounds
+/// (used for millisecond curves such as echo delay, reverb decay, and loop/roll time).
+pub fn parse_fade_json_curves_bounded(
+    raw_json: &str,
+    minimum: f64,
+    maximum: f64,
+) -> Option<AutomationCurves> {
     let val: serde_json::Value = serde_json::from_str(raw_json).ok()?;
     let arr = val.as_array()?;
     if arr.is_empty() {
@@ -488,8 +499,8 @@ pub fn parse_fade_json_curves(raw_json: &str) -> Option<AutomationCurves> {
 
     Some(AutomationCurves {
         curves,
-        minimum: 0.0,
-        maximum: 1.0,
+        minimum,
+        maximum,
     })
 }
 
@@ -507,7 +518,74 @@ fn parse_ms_meta(map: &HashMap<String, String>, key: &str) -> Option<u64> {
 }
 
 fn parse_deck_fade_curves(map: &HashMap<String, String>, dir: &str) -> DeckCurves {
+    const MAX_MS_BOUND: f64 = 30_000.0;
     let key = |suffix: &str| format!("audio.fade_{dir}_{suffix}");
+
+    let echo_delay = map
+        .get(&key("echo_delay_time_curves"))
+        .and_then(|s| parse_fade_json_curves_bounded(s, 0.0, MAX_MS_BOUND));
+    let echo_dw = map
+        .get(&key("echo_dry_wet_curves"))
+        .and_then(|s| parse_fade_json_curves(s));
+    let echo_fb = map
+        .get(&key("echo_feedback_curves"))
+        .and_then(|s| parse_fade_json_curves(s));
+    let echo_send = map
+        .get(&key("echo_send_level_curves"))
+        .and_then(|s| parse_fade_json_curves(s));
+    let echo =
+        if echo_delay.is_some() || echo_dw.is_some() || echo_fb.is_some() || echo_send.is_some() {
+            Some(EchoCurves {
+                delay_time_ms: echo_delay,
+                dry_wet: echo_dw,
+                feedback: echo_fb,
+                send_level: echo_send,
+            })
+        } else {
+            None
+        };
+
+    let rev_bright = map
+        .get(&key("reverb_brightness_curves"))
+        .and_then(|s| parse_fade_json_curves(s));
+    let rev_damp = map
+        .get(&key("reverb_damping_curves"))
+        .and_then(|s| parse_fade_json_curves(s));
+    let rev_decay = map
+        .get(&key("reverb_decay_time_curves"))
+        .and_then(|s| parse_fade_json_curves_bounded(s, 0.0, MAX_MS_BOUND));
+    let rev_dw = map
+        .get(&key("reverb_dry_wet_curves"))
+        .and_then(|s| parse_fade_json_curves(s));
+    let rev_room = map
+        .get(&key("reverb_room_size_curves"))
+        .and_then(|s| parse_fade_json_curves(s));
+    let rev_send = map
+        .get(&key("reverb_send_level_curves"))
+        .and_then(|s| parse_fade_json_curves(s));
+    let reverb = if rev_bright.is_some()
+        || rev_damp.is_some()
+        || rev_decay.is_some()
+        || rev_dw.is_some()
+        || rev_room.is_some()
+        || rev_send.is_some()
+    {
+        Some(ReverbCurves {
+            brightness: rev_bright,
+            damping: rev_damp,
+            decay_time_ms: rev_decay,
+            dry_wet: rev_dw,
+            room_size: rev_room,
+            send_level: rev_send,
+        })
+    } else {
+        None
+    };
+
+    let roll_time_ms = map
+        .get(&key("roll_time_curves"))
+        .and_then(|s| parse_fade_json_curves_bounded(s, 0.0, MAX_MS_BOUND));
+
     let mut deck = DeckCurves {
         volume: map
             .get(&key("curves"))
@@ -527,6 +605,9 @@ fn parse_deck_fade_curves(map: &HashMap<String, String>, dir: &str) -> DeckCurve
         filter_resonance: map
             .get(&key("filter_resonance_curves"))
             .and_then(|s| parse_fade_json_curves(s)),
+        echo,
+        reverb,
+        roll_time_ms,
         ..Default::default()
     };
 
@@ -2534,5 +2615,88 @@ mod tests {
             &map_a,
             &map_b
         ));
+    }
+
+    #[test]
+    fn wire_fade_metadata_parses_echo_reverb_and_roll_curves_without_clamping_ms() {
+        use crate::playback::mix::curve::eval_curves;
+
+        let mut map_a = HashMap::new();
+        map_a.insert(
+            "audio.fade_out_echo_delay_time_curves".to_string(),
+            r#"[{"start_point":0,"end_point":1,"fade_curve":[{"x":0,"y":469.25},{"x":1,"y":469.25}]}]"#
+                .to_string(),
+        );
+        map_a.insert(
+            "audio.fade_out_echo_dry_wet_curves".to_string(),
+            r#"[{"start_point":0,"end_point":1,"fade_curve":[{"x":0,"y":0},{"x":1,"y":0.52}]}]"#
+                .to_string(),
+        );
+        map_a.insert(
+            "audio.fade_out_echo_feedback_curves".to_string(),
+            r#"[{"start_point":0,"end_point":1,"fade_curve":[{"x":0,"y":0.67},{"x":1,"y":0.67}]}]"#
+                .to_string(),
+        );
+        map_a.insert(
+            "audio.fade_out_echo_send_level_curves".to_string(),
+            r#"[{"start_point":0,"end_point":1,"fade_curve":[{"x":0,"y":1},{"x":1,"y":1}]}]"#
+                .to_string(),
+        );
+        map_a.insert(
+            "audio.fade_out_reverb_decay_time_curves".to_string(),
+            r#"[{"start_point":0,"end_point":1,"fade_curve":[{"x":0,"y":7260},{"x":1,"y":7260}]}]"#
+                .to_string(),
+        );
+        map_a.insert(
+            "audio.fade_out_reverb_brightness_curves".to_string(),
+            r#"[{"start_point":0,"end_point":1,"fade_curve":[{"x":0,"y":0.6928},{"x":1,"y":0.6928}]}]"#
+                .to_string(),
+        );
+        map_a.insert(
+            "audio.fade_out_reverb_damping_curves".to_string(),
+            r#"[{"start_point":0,"end_point":1,"fade_curve":[{"x":0,"y":0.1},{"x":1,"y":0.1}]}]"#
+                .to_string(),
+        );
+        map_a.insert(
+            "audio.fade_out_reverb_dry_wet_curves".to_string(),
+            r#"[{"start_point":0,"end_point":1,"fade_curve":[{"x":0,"y":0},{"x":1,"y":0.85}]}]"#
+                .to_string(),
+        );
+        map_a.insert(
+            "audio.fade_out_reverb_room_size_curves".to_string(),
+            r#"[{"start_point":0,"end_point":1,"fade_curve":[{"x":0,"y":0.5},{"x":1,"y":0.5}]}]"#
+                .to_string(),
+        );
+        map_a.insert(
+            "audio.fade_out_reverb_send_level_curves".to_string(),
+            r#"[{"start_point":0,"end_point":1,"fade_curve":[{"x":0,"y":1},{"x":1,"y":1}]}]"#
+                .to_string(),
+        );
+        map_a.insert(
+            "audio.fade_out_roll_time_curves".to_string(),
+            r#"[{"start_point":0,"end_point":1,"fade_curve":[{"x":0,"y":7748},{"x":1,"y":7748}]}]"#
+                .to_string(),
+        );
+
+        let deck = parse_deck_fade_curves(&map_a, "out");
+        let echo = deck.echo.as_ref().expect("echo curves must parse");
+        assert!(
+            (eval_curves(echo.delay_time_ms.as_ref().unwrap(), 0.5).unwrap() - 469.25).abs() < 1e-6
+        );
+        assert!((eval_curves(echo.feedback.as_ref().unwrap(), 0.5).unwrap() - 0.67).abs() < 1e-6);
+        assert!((eval_curves(echo.dry_wet.as_ref().unwrap(), 1.0).unwrap() - 0.52).abs() < 1e-6);
+
+        let rev = deck.reverb.as_ref().expect("reverb curves must parse");
+        assert!(
+            (eval_curves(rev.decay_time_ms.as_ref().unwrap(), 0.5).unwrap() - 7260.0).abs() < 1e-6
+        );
+        assert!(
+            (eval_curves(rev.brightness.as_ref().unwrap(), 0.5).unwrap() - 0.6928).abs() < 1e-6
+        );
+        assert!((eval_curves(rev.dry_wet.as_ref().unwrap(), 1.0).unwrap() - 0.85).abs() < 1e-6);
+
+        assert!(
+            (eval_curves(deck.roll_time_ms.as_ref().unwrap(), 0.5).unwrap() - 7748.0).abs() < 1e-6
+        );
     }
 }

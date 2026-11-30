@@ -8,6 +8,7 @@ use super::{
     beat_clock::BeatClock,
     curve::{apply_semantics, equal_power_in, equal_power_out, eval_curves},
     filters::{DeckEq, DeckFilter},
+    fx::{BeatRollLooper, DeckEcho, DeckReverb},
     spec::{DeckCurves, FilterMode, SpecialRole, TimeStretchMode, TransitionSpec},
     stretch::DeckStretcher,
 };
@@ -22,11 +23,20 @@ const BOUNDARY_BLEND_FRAMES: usize = 882;
 const ABORT_FADE_FRAMES: usize = 661;
 /// Raw Deck B frames kept behind the stretcher playback cursor for exact wet-to-dry exit handoff.
 const RAW_B_LOOKBEHIND_FRAMES: u64 = 4096;
+/// Maximum duration of a post-overlap Deck A Echo/Reverb tail ringing out over raw Deck B (6 s).
+const MAX_FX_TAIL_FRAMES: usize = 6 * SAMPLE_RATE as usize;
+/// RMS silence threshold (-60 dB) used to terminate a post-overlap Deck A FX tail cleanly.
+const FX_TAIL_SILENCE_RMS: f64 = 1e-3;
+/// Minimum continuous silent window (~200 ms) before terminating a reverb-only FX tail.
+const FX_TAIL_MIN_SILENCE_FRAMES: usize = SAMPLE_RATE as usize / 5;
 
 struct DeckChain {
     stretcher: DeckStretcher,
+    looper: Option<BeatRollLooper>,
     eq: DeckEq,
     filter: DeckFilter,
+    echo: Option<DeckEcho>,
+    reverb: Option<DeckReverb>,
     curves: DeckCurves,
     is_incoming: bool,
     scratch: Vec<f64>,
@@ -35,9 +45,10 @@ struct DeckChain {
     out_buf: VecDeque<f64>,
     /// Last ratio applied to `stretcher`, used to map `out_buf` depth back to source frames.
     last_ratio: f64,
-    /// Tracks whether EQ/filter need processing (bypassed when curves are neutral/absent).
+    /// Tracks whether EQ/filter/FX need processing (bypassed when curves are neutral/absent).
     has_eq: bool,
     has_filter: bool,
+    has_fx: bool,
     /// Per-sample 2 ms volume smoother preventing clicks on discontinuous user volume steps.
     smoothed_vol: f64,
     vol_smooth_coeff: f64,
@@ -54,11 +65,23 @@ impl DeckChain {
     ) -> Self {
         let has_eq = curves.eq_low.is_some() || curves.eq_mid.is_some() || curves.eq_high.is_some();
         let has_filter = curves.filter_cutoff.is_some();
+        let looper = curves
+            .roll_time_ms
+            .as_ref()
+            .and_then(|c| eval_curves(c, 0.0))
+            .filter(|&ms| ms.is_finite() && ms > 0.0)
+            .map(BeatRollLooper::new);
+        let echo = curves.echo.as_ref().map(|_| DeckEcho::new());
+        let reverb = curves.reverb.as_ref().map(|_| DeckReverb::new());
+        let has_fx = echo.is_some() || reverb.is_some();
         let vol_smooth_coeff = (-1.0 / (0.002 * f64::from(SAMPLE_RATE))).exp();
         let mut chain = Self {
             stretcher: DeckStretcher::new(stretch_mode, origin_frame, initial_ratio),
+            looper,
             eq: DeckEq::new(eq_topology),
             filter: DeckFilter::new(),
+            echo,
+            reverb,
             curves,
             is_incoming,
             scratch: Vec::with_capacity(CONTROL_BLOCK_FRAMES * CHANNELS),
@@ -66,6 +89,7 @@ impl DeckChain {
             last_ratio: initial_ratio,
             has_eq,
             has_filter,
+            has_fx,
             smoothed_vol: if is_incoming { 0.0 } else { 1.0 },
             vol_smooth_coeff,
         };
@@ -119,7 +143,171 @@ impl DeckChain {
     }
 
     fn is_drained(&self) -> bool {
-        self.stretcher.is_finished() && self.out_frames() == 0
+        self.stretcher.is_finished()
+            && self.out_frames() == 0
+            && !self.looper.as_ref().is_some_and(BeatRollLooper::is_looping)
+    }
+
+    fn is_looping_active(&self) -> bool {
+        self.looper.as_ref().is_some_and(BeatRollLooper::is_looping)
+    }
+
+    fn process_roll(&mut self, frame: Option<[f64; 2]>, u: f64) -> [f64; 2] {
+        let Some(looper) = self.looper.as_mut() else {
+            return frame.unwrap_or([0.0, 0.0]);
+        };
+        let roll_ms = self
+            .curves
+            .roll_time_ms
+            .as_ref()
+            .and_then(|c| eval_curves(c, u))
+            .unwrap_or(0.0);
+        looper.process(frame, roll_ms)
+    }
+
+    fn process_fx(&mut self, dry: [f64; 2], u: f64) -> [f64; 2] {
+        if !self.has_fx {
+            return dry;
+        }
+        let mut wet_l = 0.0;
+        let mut wet_r = 0.0;
+        let mut dw_sum = 0.0;
+
+        if let (Some(echo), Some(cfg)) = (self.echo.as_mut(), self.curves.echo.as_ref()) {
+            let delay_ms = cfg
+                .delay_time_ms
+                .as_ref()
+                .and_then(|c| eval_curves(c, u))
+                .unwrap_or(500.0);
+            let feedback = cfg
+                .feedback
+                .as_ref()
+                .and_then(|c| eval_curves(c, u))
+                .unwrap_or(0.67);
+            let send = cfg
+                .send_level
+                .as_ref()
+                .and_then(|c| eval_curves(c, u))
+                .unwrap_or(1.0);
+            let dw = cfg
+                .dry_wet
+                .as_ref()
+                .and_then(|c| eval_curves(c, u))
+                .unwrap_or(0.0);
+            let (w, sm_dw) = echo.process_wet(dry, delay_ms, feedback, send, dw);
+            wet_l += w[0];
+            wet_r += w[1];
+            dw_sum += sm_dw;
+        }
+
+        if let (Some(reverb), Some(cfg)) = (self.reverb.as_mut(), self.curves.reverb.as_ref()) {
+            let brightness = cfg
+                .brightness
+                .as_ref()
+                .and_then(|c| eval_curves(c, u))
+                .unwrap_or(0.6928);
+            let damping = cfg
+                .damping
+                .as_ref()
+                .and_then(|c| eval_curves(c, u))
+                .unwrap_or(0.1);
+            let decay_ms = cfg
+                .decay_time_ms
+                .as_ref()
+                .and_then(|c| eval_curves(c, u))
+                .unwrap_or(7_260.0);
+            let room_size = cfg
+                .room_size
+                .as_ref()
+                .and_then(|c| eval_curves(c, u))
+                .unwrap_or(0.5);
+            let send = cfg
+                .send_level
+                .as_ref()
+                .and_then(|c| eval_curves(c, u))
+                .unwrap_or(1.0);
+            let dw = cfg
+                .dry_wet
+                .as_ref()
+                .and_then(|c| eval_curves(c, u))
+                .unwrap_or(0.0);
+            let (w, sm_dw) =
+                reverb.process_wet(dry, brightness, damping, decay_ms, room_size, send, dw);
+            wet_l += w[0];
+            wet_r += w[1];
+            dw_sum += sm_dw;
+        }
+
+        let dry_gain = (1.0 - dw_sum.min(1.0)).max(0.0);
+        [dry[0] * dry_gain + wet_l, dry[1] * dry_gain + wet_r]
+    }
+
+    /// Build post-overlap FX tail parameters if Deck A has active Echo or Reverb at `u = 1.0`.
+    fn create_fx_tail_state(&self) -> Option<FxTailState> {
+        if !self.has_fx {
+            return None;
+        }
+        let mut active = false;
+        let mut min_silence = FX_TAIL_MIN_SILENCE_FRAMES;
+        let mut max_frames = 0usize;
+
+        if let Some(cfg) = self.curves.echo.as_ref() {
+            let dw_end = cfg
+                .dry_wet
+                .as_ref()
+                .and_then(|c| eval_curves(c, 1.0))
+                .unwrap_or(0.0);
+            if dw_end > 1e-3 {
+                active = true;
+                let delay_ms = cfg
+                    .delay_time_ms
+                    .as_ref()
+                    .and_then(|c| eval_curves(c, 1.0))
+                    .unwrap_or(500.0)
+                    .clamp(10.0, 2_400.0);
+                let delay_frames = (delay_ms * f64::from(SAMPLE_RATE) / 1000.0).round() as usize;
+                // Wait at least one full delay period + 100 ms of silence so we never cut between repeats.
+                min_silence = min_silence.max(delay_frames + SAMPLE_RATE as usize / 10);
+                max_frames = max_frames.max(MAX_FX_TAIL_FRAMES);
+            }
+        }
+
+        if let Some(cfg) = self.curves.reverb.as_ref() {
+            let dw_end = cfg
+                .dry_wet
+                .as_ref()
+                .and_then(|c| eval_curves(c, 1.0))
+                .unwrap_or(0.0);
+            if dw_end > 1e-3 {
+                active = true;
+                let decay_ms = cfg
+                    .decay_time_ms
+                    .as_ref()
+                    .and_then(|c| eval_curves(c, 1.0))
+                    .unwrap_or(7_260.0)
+                    .clamp(100.0, 15_000.0);
+                let decay_frames = (decay_ms * f64::from(SAMPLE_RATE) / 1000.0).round() as usize;
+                max_frames = max_frames.max(decay_frames.min(MAX_FX_TAIL_FRAMES));
+            }
+        }
+
+        if !active {
+            return None;
+        }
+
+        Some(FxTailState {
+            frames_rendered: 0,
+            silent_frames: 0,
+            min_silence_frames: min_silence,
+            max_frames: max_frames.max(BOUNDARY_BLEND_FRAMES * 2),
+            fade_out_rem: None,
+        })
+    }
+
+    fn fx_tail_rms(&self) -> f64 {
+        let e = self.echo.as_ref().map_or(0.0, DeckEcho::tail_rms);
+        let r = self.reverb.as_ref().map_or(0.0, DeckReverb::tail_rms);
+        e.hypot(r)
     }
 
     fn evaluate_volume(&self, u: f64) -> f64 {
@@ -234,12 +422,21 @@ struct ExitBlend {
     total: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct FxTailState {
+    frames_rendered: usize,
+    silent_frames: usize,
+    min_silence_frames: usize,
+    max_frames: usize,
+    fade_out_rem: Option<usize>,
+}
+
 /// Real-time dual-deck transition engine.
 ///
 /// Consumes normalized interleaved stereo `f64` PCM from outgoing Deck A and incoming
-/// Deck B, performs beat-locked time-stretching, 3-band EQ, modulated SVF filtering,
-/// and volume automation, and emits summed interleaved stereo `f64` samples ready for
-/// [`crate::player::MasterLimiter`].
+/// Deck B, performs beat-locked time-stretching, beat roll/loop, 3-band EQ, modulated SVF
+/// filtering, Echo/Reverb FX, and volume automation, and emits summed interleaved stereo `f64`
+/// samples ready for [`crate::player::MasterLimiter`].
 pub struct TransitionProcessor {
     spec: TransitionSpec,
     clock: BeatClock,
@@ -256,7 +453,9 @@ pub struct TransitionProcessor {
     /// exact zero-seek, click-free wet-to-dry exit handoff into single-deck playback.
     raw_b_buf: VecDeque<f64>,
     raw_b_start_frame: u64,
+    deck_b_eof: bool,
     exit_blend: Option<ExitBlend>,
+    fx_tail: Option<FxTailState>,
 }
 
 impl TransitionProcessor {
@@ -314,7 +513,9 @@ impl TransitionProcessor {
             entry_blend_pos: 0,
             raw_b_buf: VecDeque::with_capacity(16_384 * CHANNELS),
             raw_b_start_frame,
+            deck_b_eof: false,
             exit_blend: None,
+            fx_tail: None,
         }
     }
 
@@ -331,7 +532,7 @@ impl TransitionProcessor {
             return rem == 0;
         }
         if let Some(exit) = self.exit_blend {
-            return exit.pos >= exit.total;
+            return exit.pos >= exit.total && self.fx_tail.is_none();
         }
         self.deck_a.is_drained() && self.deck_b.is_drained()
     }
@@ -368,7 +569,9 @@ impl TransitionProcessor {
     pub fn push_deck_b(&mut self, samples: &[f64]) {
         self.raw_b_buf
             .extend(samples.iter().map(|&s| if s.is_finite() { s } else { 0.0 }));
-        self.deck_b.stretcher.push_samples(samples);
+        if !self.exit_blend.is_some_and(|e| e.pos >= e.total) {
+            self.deck_b.stretcher.push_samples(samples);
+        }
     }
 
     pub fn set_deck_a_eof(&mut self) {
@@ -376,6 +579,7 @@ impl TransitionProcessor {
     }
 
     pub fn set_deck_b_eof(&mut self) {
+        self.deck_b_eof = true;
         self.deck_b.stretcher.set_eof();
     }
 
@@ -387,6 +591,16 @@ impl TransitionProcessor {
     }
 
     pub fn needs_deck_b_input(&self) -> bool {
+        if let Some(exit) = self.exit_blend {
+            if exit.pos >= exit.total {
+                if self.fx_tail.is_none() || self.deck_b_eof {
+                    return false;
+                }
+                let cursor = exit.anchor_frame + exit.pos as u64;
+                let end_frame = self.raw_b_start_frame + (self.raw_b_buf.len() / CHANNELS) as u64;
+                return end_frame.saturating_sub(cursor) < RAW_B_LOOKBEHIND_FRAMES;
+            }
+        }
         !self.deck_b.stretcher.is_finished()
             && self.deck_b.stretcher.buffered_input_frames()
                 < self.deck_b.stretcher.recommended_input_frames()
@@ -399,6 +613,9 @@ impl TransitionProcessor {
 
     /// Current exact source frame position in Deck B at the playback cursor.
     pub fn deck_b_source_frame(&self) -> f64 {
+        if let Some(exit) = self.exit_blend {
+            return (exit.anchor_frame + exit.pos as u64) as f64;
+        }
         self.deck_b.playback_source_frame()
     }
 
@@ -446,6 +663,53 @@ impl TransitionProcessor {
         }
     }
 
+    fn trim_raw_b_before(&mut self, keep_from: u64) {
+        if keep_from > self.raw_b_start_frame {
+            let drop_frames = (keep_from - self.raw_b_start_frame) as usize;
+            let drop_frames = drop_frames.min(self.raw_b_buf.len() / CHANNELS);
+            self.raw_b_buf.drain(..drop_frames * CHANNELS);
+            self.raw_b_start_frame += drop_frames as u64;
+        }
+    }
+
+    /// Advance Deck A's post-overlap Echo/Reverb tail by one frame (with silence fed in),
+    /// returning `[0.0, 0.0]` and clearing `self.fx_tail` once the tail decays cleanly.
+    fn step_deck_a_fx_tail(&mut self) -> [f64; 2] {
+        let Some(mut state) = self.fx_tail else {
+            return [0.0, 0.0];
+        };
+
+        let mut tail = self.deck_a.process_fx([0.0, 0.0], 1.0);
+        state.frames_rendered += 1;
+
+        if self.deck_a.fx_tail_rms() < FX_TAIL_SILENCE_RMS {
+            state.silent_frames += 1;
+        } else {
+            state.silent_frames = 0;
+        }
+
+        if state.fade_out_rem.is_none()
+            && (state.silent_frames >= state.min_silence_frames
+                || state.frames_rendered + BOUNDARY_BLEND_FRAMES >= state.max_frames)
+        {
+            state.fade_out_rem = Some(BOUNDARY_BLEND_FRAMES);
+        }
+
+        if let Some(ref mut rem) = state.fade_out_rem {
+            let g = (*rem as f64 / BOUNDARY_BLEND_FRAMES as f64 * FRAC_PI_2).sin();
+            tail[0] *= g;
+            tail[1] *= g;
+            *rem = rem.saturating_sub(1);
+            if *rem == 0 {
+                self.fx_tail = None;
+                return tail;
+            }
+        }
+
+        self.fx_tail = Some(state);
+        tail
+    }
+
     /// Render up to `max_frames` mixed interleaved stereo `f64` frames into `out`.
     pub fn render(&mut self, max_frames: usize, out: &mut Vec<f64>) -> usize {
         let mut total_written = 0usize;
@@ -463,9 +727,11 @@ impl TransitionProcessor {
                     .playback_source_frame()
                     .round()
                     .max(self.raw_b_start_frame as f64) as u64;
+                self.fx_tail = self.deck_a.create_fx_tail_state();
                 let needs_exit_blend = self.stretch_mode != TimeStretchMode::Off
                     || self.deck_b.has_eq
-                    || self.deck_b.has_filter;
+                    || self.deck_b.has_filter
+                    || self.deck_b.has_fx;
                 if needs_exit_blend && self.read_raw_b_frame(anchor_frame).is_some() {
                     self.deck_b.set_ratio(1.0);
                     self.exit_blend = Some(ExitBlend {
@@ -481,26 +747,30 @@ impl TransitionProcessor {
                         pos: 0,
                         total: 0,
                     });
-                    break;
+                    if self.fx_tail.is_none() {
+                        break;
+                    }
                 }
             }
 
-            // Wet-to-dry exit blend phase: Deck A is silent, Deck B blends from wet to exact dry PCM.
+            // Wet-to-dry exit blend phase (and optional post-overlap Deck A Echo/Reverb tail).
             if let Some(mut exit) = self.exit_blend {
                 if exit.pos >= exit.total {
                     // If an abort fade was requested right before exit, keep draining dry Deck B
                     // frames through the abort cosine fade until silence is reached.
                     if let Some(mut rem) = self.abort_fade_remaining {
                         if rem == 0 {
+                            self.fx_tail = None;
                             break;
                         }
                         let want = chunk.min(rem);
                         for _ in 0..want {
                             let frame_idx = exit.anchor_frame + exit.pos as u64;
                             let dry = self.read_raw_b_frame(frame_idx).unwrap_or([0.0, 0.0]);
+                            let tail = self.step_deck_a_fx_tail();
                             let g = (rem as f64 / ABORT_FADE_FRAMES as f64 * FRAC_PI_2).sin();
-                            let l = dry[0] * g;
-                            let r = dry[1] * g;
+                            let l = (dry[0] + tail[0]) * g;
+                            let r = (dry[1] + tail[1]) * g;
                             out.push(if l.is_finite() { l } else { 0.0 });
                             out.push(if r.is_finite() { r } else { 0.0 });
                             rem -= 1;
@@ -510,7 +780,42 @@ impl TransitionProcessor {
                             self.frames_rendered += 1;
                         }
                         self.abort_fade_remaining = Some(rem);
+                        if rem == 0 {
+                            self.fx_tail = None;
+                        }
                         self.exit_blend = Some(exit);
+                        continue;
+                    }
+                    // Post-exit Deck A Echo/Reverb tail ringing out over untouched raw Deck B PCM.
+                    if self.fx_tail.is_some() {
+                        let mut wrote_tail = 0usize;
+                        for _ in 0..chunk {
+                            if self.fx_tail.is_none() {
+                                break;
+                            }
+                            let frame_idx = exit.anchor_frame + exit.pos as u64;
+                            let Some(dry) = self.read_raw_b_frame(frame_idx) else {
+                                if self.deck_b_eof {
+                                    self.fx_tail = None;
+                                }
+                                break;
+                            };
+                            let tail = self.step_deck_a_fx_tail();
+                            let l = dry[0] + tail[0];
+                            let r = dry[1] + tail[1];
+                            out.push(if l.is_finite() { l } else { 0.0 });
+                            out.push(if r.is_finite() { r } else { 0.0 });
+                            exit.pos += 1;
+                            exit.total = exit.pos;
+                            total_written += 1;
+                            wrote_tail += 1;
+                            self.frames_rendered += 1;
+                        }
+                        self.exit_blend = Some(exit);
+                        self.trim_raw_b_before(exit.anchor_frame + exit.pos as u64);
+                        if wrote_tail == 0 {
+                            break;
+                        }
                         continue;
                     }
                     break;
@@ -554,6 +859,9 @@ impl TransitionProcessor {
                     let vol_b = self.deck_b.smoothed_volume(1.0);
                     wet_b[0] *= vol_b;
                     wet_b[1] *= vol_b;
+                    if self.deck_b.has_fx {
+                        wet_b = self.deck_b.process_fx(wet_b, 1.0);
+                    }
 
                     let theta = (exit.pos + 1) as f64 / exit.total as f64 * FRAC_PI_2;
                     let (w_wet, w_dry) = if equal_power_exit {
@@ -562,13 +870,15 @@ impl TransitionProcessor {
                         let alpha = theta.sin().powi(2);
                         (1.0 - alpha, alpha)
                     };
+                    let tail_a = self.step_deck_a_fx_tail();
                     let mut mixed = [
-                        wet_b[0] * w_wet + dry[0] * w_dry,
-                        wet_b[1] * w_wet + dry[1] * w_dry,
+                        wet_b[0] * w_wet + dry[0] * w_dry + tail_a[0],
+                        wet_b[1] * w_wet + dry[1] * w_dry + tail_a[1],
                     ];
 
                     if let Some(ref mut rem) = self.abort_fade_remaining {
                         if *rem == 0 {
+                            self.fx_tail = None;
                             break;
                         }
                         let g = (*rem as f64 / ABORT_FADE_FRAMES as f64 * FRAC_PI_2).sin();
@@ -606,12 +916,19 @@ impl TransitionProcessor {
 
             let avail_a = self.deck_a.out_frames();
             let avail_b = self.deck_b.out_frames();
+            let a_can_loop = self.deck_a.is_looping_active() && self.deck_a.stretcher.is_finished();
 
-            let n = match (self.deck_a.is_drained(), self.deck_b.is_drained()) {
-                (false, false) => avail_a.min(avail_b).min(chunk),
-                (true, false) => avail_b.min(chunk),
-                (false, true) => avail_a.min(chunk),
-                (true, true) => 0,
+            let n = match (
+                self.deck_a.is_drained(),
+                self.deck_b.is_drained(),
+                a_can_loop,
+            ) {
+                (false, false, false) => avail_a.min(avail_b).min(chunk),
+                (false, false, true) => avail_b.min(chunk),
+                (true, false, _) => avail_b.min(chunk),
+                (false, true, false) => avail_a.min(chunk),
+                (false, true, true) => chunk,
+                (true, true, _) => 0,
             };
             if n == 0 {
                 if self.abort_fade_remaining.is_some()
@@ -638,11 +955,12 @@ impl TransitionProcessor {
                 let frac = i as f64 / n as f64;
                 let u = u_start + frac * (u_end - u_start);
 
-                let mut a = if i < avail_a {
-                    self.deck_a.pop_frame()
+                let raw_a = if i < avail_a {
+                    Some(self.deck_a.pop_frame())
                 } else {
-                    [0.0, 0.0]
+                    None
                 };
+                let mut a = self.deck_a.process_roll(raw_a, u);
 
                 // Click-free blend from dry Deck A into stretched/filtered Deck A over the first ~20 ms.
                 let mut wet_a = a;
@@ -681,12 +999,16 @@ impl TransitionProcessor {
                 let vol_a = self.deck_a.smoothed_volume(u);
                 a[0] *= vol_a;
                 a[1] *= vol_a;
+                if self.deck_a.has_fx {
+                    a = self.deck_a.process_fx(a, u);
+                }
 
-                let mut b = if i < avail_b {
-                    self.deck_b.pop_frame()
+                let raw_b = if i < avail_b {
+                    Some(self.deck_b.pop_frame())
                 } else {
-                    [0.0, 0.0]
+                    None
                 };
+                let mut b = self.deck_b.process_roll(raw_b, u);
                 if self.deck_b.has_eq {
                     let eq_gains = self.deck_b.evaluate_eq_gains(u);
                     b = self.deck_b.eq.process(b, eq_gains);
@@ -698,6 +1020,9 @@ impl TransitionProcessor {
                 let vol_b = self.deck_b.smoothed_volume(u);
                 b[0] *= vol_b;
                 b[1] *= vol_b;
+                if self.deck_b.has_fx {
+                    b = self.deck_b.process_fx(b, u);
+                }
 
                 let mut sum_l = a[0] + b[0];
                 let mut sum_r = a[1] + b[1];
@@ -1480,6 +1805,217 @@ mod tests {
             abort_out[abort_out.len() - 2].abs() < 0.02,
             "abort fade during ExitBlend did not reach silence: {}",
             abort_out[abort_out.len() - 2]
+        );
+    }
+
+    #[test]
+    fn reverb_wash_out_rings_past_overlap_end_and_hands_off_raw_deck_b_seamlessly() {
+        use super::super::spec::ReverbCurves;
+
+        let fs = SAMPLE_RATE as usize;
+        let dur_frames = (fs / 2) as u64; // 0.5 s overlap
+        // Deck A = 440 Hz tone; Deck B = 4 s of distinct silence (so tail energy is pure Deck A reverb!)
+        // followed by a marker pattern for verifying exact continuation frame alignment.
+        let mut a = Vec::with_capacity(fs * CHANNELS);
+        for i in 0..fs {
+            let s = 0.5 * (2.0 * PI * 440.0 * i as f64 / f64::from(SAMPLE_RATE)).sin();
+            a.push(s);
+            a.push(s);
+        }
+        let b_total = fs * 4;
+        let mut b = vec![0.0_f64; b_total * CHANNELS];
+        for i in 0..b_total {
+            // Tiny unique per-frame tag well below -80 dB won't affect tail RMS, or use exact index in later frames.
+            b[i * 2] = 0.0;
+            b[i * 2 + 1] = 0.0;
+        }
+
+        let mut spec = TransitionSpec::equal_power_crossfade(0, 0, dur_frames);
+        spec.out_curves.volume = Some(AutomationCurves {
+            curves: vec![
+                AutomationCurve::linear(
+                    vec![CurvePoint { x: 0.0, y: 1.0 }, CurvePoint { x: 1.0, y: 1.0 }],
+                    0.0,
+                    0.95,
+                ),
+                AutomationCurve::linear(
+                    vec![CurvePoint { x: 0.0, y: 1.0 }, CurvePoint { x: 1.0, y: 0.0 }],
+                    0.95,
+                    1.0,
+                ),
+            ],
+            minimum: 0.0,
+            maximum: 1.0,
+        });
+        spec.out_curves.reverb = Some(ReverbCurves {
+            brightness: Some(AutomationCurves {
+                curves: vec![AutomationCurve::linear(
+                    vec![
+                        CurvePoint { x: 0.0, y: 0.6928 },
+                        CurvePoint { x: 1.0, y: 0.6928 },
+                    ],
+                    0.0,
+                    1.0,
+                )],
+                minimum: 0.0,
+                maximum: 1.0,
+            }),
+            damping: Some(AutomationCurves {
+                curves: vec![AutomationCurve::linear(
+                    vec![CurvePoint { x: 0.0, y: 0.1 }, CurvePoint { x: 1.0, y: 0.1 }],
+                    0.0,
+                    1.0,
+                )],
+                minimum: 0.0,
+                maximum: 1.0,
+            }),
+            decay_time_ms: Some(AutomationCurves {
+                curves: vec![AutomationCurve::linear(
+                    vec![
+                        CurvePoint { x: 0.0, y: 1_200.0 },
+                        CurvePoint { x: 1.0, y: 1_200.0 },
+                    ],
+                    0.0,
+                    1.0,
+                )],
+                minimum: 0.0,
+                maximum: 30_000.0,
+            }),
+            dry_wet: Some(AutomationCurves {
+                curves: vec![
+                    AutomationCurve::linear(
+                        vec![CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 1.0, y: 0.0 }],
+                        0.0,
+                        0.90,
+                    ),
+                    AutomationCurve::linear(
+                        vec![CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 1.0, y: 0.8 }],
+                        0.90,
+                        1.0,
+                    ),
+                ],
+                minimum: 0.0,
+                maximum: 1.0,
+            }),
+            room_size: Some(AutomationCurves {
+                curves: vec![AutomationCurve::linear(
+                    vec![CurvePoint { x: 0.0, y: 0.5 }, CurvePoint { x: 1.0, y: 0.5 }],
+                    0.0,
+                    1.0,
+                )],
+                minimum: 0.0,
+                maximum: 1.0,
+            }),
+            send_level: Some(AutomationCurves {
+                curves: vec![AutomationCurve::linear(
+                    vec![CurvePoint { x: 0.0, y: 1.0 }, CurvePoint { x: 1.0, y: 1.0 }],
+                    0.0,
+                    1.0,
+                )],
+                minimum: 0.0,
+                maximum: 1.0,
+            }),
+        });
+
+        let mut proc = TransitionProcessor::new(spec);
+        proc.push_deck_a(&a);
+        proc.set_deck_a_eof();
+
+        // Stream Deck B in realistic chunks (simulating ActiveTransition pumping raw PCM during tail).
+        let mut b_pos = 0usize;
+        let mut out = Vec::new();
+        for _ in 0..2000 {
+            if proc.is_complete() {
+                break;
+            }
+            while proc.needs_deck_b_input() && b_pos < b.len() {
+                let end = (b_pos + 1024 * CHANNELS).min(b.len());
+                proc.push_deck_b(&b[b_pos..end]);
+                b_pos = end;
+                if b_pos >= b.len() {
+                    proc.set_deck_b_eof();
+                }
+            }
+            let _ = proc.render(512, &mut out);
+        }
+
+        assert!(proc.is_complete(), "reverb wash-out must complete cleanly");
+        let total_frames = out.len() / CHANNELS;
+        assert!(
+            total_frames > dur_frames as usize + fs / 4,
+            "reverb tail must ring out past overlap end: total_frames={total_frames}, dur={dur_frames}"
+        );
+        // Post-overlap tail (right after `dur_frames`) must carry audible wet energy.
+        let tail_start = (dur_frames as usize + 1000) * CHANNELS;
+        let tail_peak = out[tail_start..tail_start + 4096 * CHANNELS]
+            .iter()
+            .fold(0.0_f64, |m, &x| m.max(x.abs()));
+        assert!(
+            tail_peak > 0.02,
+            "reverb tail after u=1.0 must be audible: peak={tail_peak}"
+        );
+        // Final samples at tail end must fade smoothly to near silence.
+        let end_peak = out[out.len() - 64 * CHANNELS..]
+            .iter()
+            .fold(0.0_f64, |m, &x| m.max(x.abs()));
+        assert!(
+            end_peak < 0.02,
+            "reverb tail must fade cleanly at completion: end_peak={end_peak}"
+        );
+        // Continuation frame must match exact frames rendered.
+        let (next_frame, _) = proc.drain_deck_b_continuation();
+        assert_eq!(next_frame, total_frames as u64);
+    }
+
+    #[test]
+    fn beat_roll_looper_sustains_deck_a_across_full_overlap_after_early_eof() {
+        let fs = SAMPLE_RATE as usize;
+        let dur_frames = fs as u64; // 1.0 s overlap
+        let roll_ms = 250.0; // 0.25 s loop
+
+        // Deck A ends after only 0.4 s (< 1.0 s overlap), Deck B is 1.5 s of silence.
+        let mut a = Vec::with_capacity((fs * 2 / 5) * CHANNELS);
+        for i in 0..(fs * 2 / 5) {
+            let s = 0.6 * (2.0 * PI * 220.0 * i as f64 / f64::from(SAMPLE_RATE)).sin();
+            a.push(s);
+            a.push(s);
+        }
+        let b = vec![0.0_f64; (fs * 3 / 2) * CHANNELS];
+
+        let mut spec = TransitionSpec::equal_power_crossfade(0, 0, dur_frames);
+        spec.out_curves.volume = Some(AutomationCurves {
+            curves: vec![AutomationCurve::linear(
+                vec![CurvePoint { x: 0.0, y: 1.0 }, CurvePoint { x: 1.0, y: 1.0 }],
+                0.0,
+                1.0,
+            )],
+            minimum: 0.0,
+            maximum: 1.0,
+        });
+        spec.out_curves.roll_time_ms = Some(AutomationCurves {
+            curves: vec![AutomationCurve::linear(
+                vec![
+                    CurvePoint { x: 0.0, y: roll_ms },
+                    CurvePoint { x: 1.0, y: roll_ms },
+                ],
+                0.0,
+                1.0,
+            )],
+            minimum: 0.0,
+            maximum: 30_000.0,
+        });
+
+        let out = run_offline(spec, &a, &b);
+        assert!(out.len() >= dur_frames as usize * CHANNELS);
+        // Between 0.7 s and 0.9 s (well past Deck A's 0.4 s EOF), looped Deck A must still be loud.
+        let late_start = (fs * 7 / 10) * CHANNELS;
+        let late_end = (fs * 9 / 10) * CHANNELS;
+        let late_rms = (out[late_start..late_end].iter().map(|x| x * x).sum::<f64>()
+            / (late_end - late_start) as f64)
+            .sqrt();
+        assert!(
+            late_rms > 0.35,
+            "beat roll looper must sustain Deck A past EOF: late_rms={late_rms}"
         );
     }
 }

@@ -175,6 +175,36 @@ pub struct BeatGrid {
     pub beats: Vec<BeatMarker>,
 }
 
+/// Automation curves for stereo beat-synced Echo Out effect on a deck.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EchoCurves {
+    /// Delay time in milliseconds (e.g. 1 beat or 3/4 beat).
+    pub delay_time_ms: Option<AutomationCurves>,
+    /// Wet/dry mix in `[0.0, 1.0]`.
+    pub dry_wet: Option<AutomationCurves>,
+    /// Feedback gain in `[0.0, 1.0)`.
+    pub feedback: Option<AutomationCurves>,
+    /// Input send level in `[0.0, 1.0]`.
+    pub send_level: Option<AutomationCurves>,
+}
+
+/// Automation curves for stereo algorithmic Reverb Out effect on a deck.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReverbCurves {
+    /// Input/output high-frequency brightness in `[0.0, 1.0]`.
+    pub brightness: Option<AutomationCurves>,
+    /// Tank high-frequency damping in `[0.0, 1.0]`.
+    pub damping: Option<AutomationCurves>,
+    /// RT60 decay time in milliseconds.
+    pub decay_time_ms: Option<AutomationCurves>,
+    /// Wet/dry mix in `[0.0, 1.0]`.
+    pub dry_wet: Option<AutomationCurves>,
+    /// Room size / delay-length scaling in `[0.0, 1.0]`.
+    pub room_size: Option<AutomationCurves>,
+    /// Input send level in `[0.0, 1.0]`.
+    pub send_level: Option<AutomationCurves>,
+}
+
 /// Automation curves and value semantics for one deck (outgoing or incoming).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DeckCurves {
@@ -188,6 +218,10 @@ pub struct DeckCurves {
     pub filter_cutoff_semantics: Option<ValueSemantics>,
     pub filter_resonance: Option<AutomationCurves>,
     pub filter_resonance_semantics: Option<ValueSemantics>,
+    pub echo: Option<EchoCurves>,
+    pub reverb: Option<ReverbCurves>,
+    /// Loop/roll segment duration in milliseconds.
+    pub roll_time_ms: Option<AutomationCurves>,
 }
 
 /// Time-stretching engine selection.
