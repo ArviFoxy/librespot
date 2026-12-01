@@ -6,8 +6,8 @@ use std::{collections::VecDeque, f64::consts::FRAC_PI_2};
 
 use super::{
     beat_clock::BeatClock,
-    curve::{apply_semantics, equal_power_in, equal_power_out, eval_curves},
-    filters::{DeckEq, DeckFilter},
+    curve::{apply_semantics, equal_power_in, equal_power_out, eval_curves, eval_curves_at_end},
+    filters::{DJ_NEUTRAL_FILTER_Q, DeckEq, DeckFilter},
     fx::{BeatRollLooper, DeckEcho, DeckReverb},
     spec::{DeckCurves, FilterMode, SpecialRole, TimeStretchMode, TransitionSpec},
     stretch::DeckStretcher,
@@ -35,6 +35,8 @@ const EXIT_ALIGN_WINDOW_FRAMES: usize = 1024;
 const EXIT_ALIGN_MAX_LAG_FRAMES: isize = 441;
 /// Short anti-click decay (~1.5 ms) if Deck A hits unexpected EOF mid-overlap while loud.
 const DECK_A_EOF_DECLICK_FRAMES: usize = 64;
+/// Maximum automatic DJ overlap bus headroom trim (`-2.0 dB` linear) during simultaneous full-level overlaps.
+const OVERLAP_TRIM_MIN: f64 = 0.794_328_234_724_281_5;
 
 struct DeckChain {
     stretcher: DeckStretcher,
@@ -252,6 +254,88 @@ impl DeckChain {
         [dry[0] * dry_gain + wet_l, dry[1] * dry_gain + wet_r]
     }
 
+    /// Step post-overlap Deck A Echo/Reverb tail using right-continuous terminal curve values at
+    /// `u = 1.0` so zero-width `[1.0, 1.0]` reverb/echo slam steps remain active while ringing out.
+    fn process_fx_tail(&mut self) -> [f64; 2] {
+        if !self.has_fx {
+            return [0.0, 0.0];
+        }
+        let mut wet_l = 0.0;
+        let mut wet_r = 0.0;
+
+        if let (Some(echo), Some(cfg)) = (self.echo.as_mut(), self.curves.echo.as_ref()) {
+            let delay_ms = cfg
+                .delay_time_ms
+                .as_ref()
+                .and_then(eval_curves_at_end)
+                .unwrap_or(500.0);
+            let feedback = cfg
+                .feedback
+                .as_ref()
+                .and_then(eval_curves_at_end)
+                .unwrap_or(0.67);
+            let send = cfg
+                .send_level
+                .as_ref()
+                .and_then(eval_curves_at_end)
+                .unwrap_or(1.0);
+            let dw = cfg
+                .dry_wet
+                .as_ref()
+                .and_then(eval_curves_at_end)
+                .unwrap_or(0.0);
+            let (w, _) = echo.process_wet([0.0, 0.0], delay_ms, feedback, send, dw);
+            wet_l += w[0];
+            wet_r += w[1];
+        }
+
+        if let (Some(reverb), Some(cfg)) = (self.reverb.as_mut(), self.curves.reverb.as_ref()) {
+            let brightness = cfg
+                .brightness
+                .as_ref()
+                .and_then(eval_curves_at_end)
+                .unwrap_or(0.6928);
+            let damping = cfg
+                .damping
+                .as_ref()
+                .and_then(eval_curves_at_end)
+                .unwrap_or(0.1);
+            let decay_ms = cfg
+                .decay_time_ms
+                .as_ref()
+                .and_then(eval_curves_at_end)
+                .unwrap_or(7_260.0);
+            let room_size = cfg
+                .room_size
+                .as_ref()
+                .and_then(eval_curves_at_end)
+                .unwrap_or(0.5);
+            let send = cfg
+                .send_level
+                .as_ref()
+                .and_then(eval_curves_at_end)
+                .unwrap_or(1.0);
+            let dw = cfg
+                .dry_wet
+                .as_ref()
+                .and_then(eval_curves_at_end)
+                .unwrap_or(0.0);
+            let (w, _) = reverb.process_wet(
+                [0.0, 0.0],
+                brightness,
+                damping,
+                decay_ms,
+                room_size,
+                send,
+                dw,
+            );
+            wet_l += w[0];
+            wet_r += w[1];
+        }
+
+        [wet_l, wet_r]
+    }
+
     /// Build post-overlap FX tail parameters if Deck A has active Echo or Reverb at `u = 1.0`.
     fn create_fx_tail_state(&self) -> Option<FxTailState> {
         if !self.has_fx {
@@ -265,14 +349,14 @@ impl DeckChain {
             let dw_end = cfg
                 .dry_wet
                 .as_ref()
-                .and_then(|c| eval_curves(c, 1.0))
+                .and_then(eval_curves_at_end)
                 .unwrap_or(0.0);
             if dw_end > 1e-3 {
                 active = true;
                 let delay_ms = cfg
                     .delay_time_ms
                     .as_ref()
-                    .and_then(|c| eval_curves(c, 1.0))
+                    .and_then(eval_curves_at_end)
                     .unwrap_or(500.0)
                     .clamp(10.0, 2_400.0);
                 let delay_frames = (delay_ms * f64::from(SAMPLE_RATE) / 1000.0).round() as usize;
@@ -286,14 +370,14 @@ impl DeckChain {
             let dw_end = cfg
                 .dry_wet
                 .as_ref()
-                .and_then(|c| eval_curves(c, 1.0))
+                .and_then(eval_curves_at_end)
                 .unwrap_or(0.0);
             if dw_end > 1e-3 {
                 active = true;
                 let decay_ms = cfg
                     .decay_time_ms
                     .as_ref()
-                    .and_then(|c| eval_curves(c, 1.0))
+                    .and_then(eval_curves_at_end)
                     .unwrap_or(7_260.0)
                     .clamp(100.0, 15_000.0);
                 let decay_frames = (decay_ms * f64::from(SAMPLE_RATE) / 1000.0).round() as usize;
@@ -385,10 +469,10 @@ impl DeckChain {
 
     fn eval_filter_for_curves(curves: &DeckCurves, u: f64) -> (FilterMode, f64, f64) {
         let Some(ref cutoff_curves) = curves.filter_cutoff else {
-            return (FilterMode::Bypass, 1000.0, std::f64::consts::FRAC_1_SQRT_2);
+            return (FilterMode::Bypass, 1000.0, DJ_NEUTRAL_FILTER_Q);
         };
         let Some(raw_cutoff) = eval_curves(cutoff_curves, u) else {
-            return (FilterMode::Bypass, 1000.0, std::f64::consts::FRAC_1_SQRT_2);
+            return (FilterMode::Bypass, 1000.0, DJ_NEUTRAL_FILTER_Q);
         };
 
         let q = curves
@@ -399,12 +483,12 @@ impl DeckChain {
                 if let Some(ref sem) = curves.filter_resonance_semantics {
                     apply_semantics(raw_q, sem)
                         .numeric
-                        .unwrap_or(std::f64::consts::FRAC_1_SQRT_2)
+                        .unwrap_or(DJ_NEUTRAL_FILTER_Q)
                 } else {
                     raw_q
                 }
             })
-            .unwrap_or(std::f64::consts::FRAC_1_SQRT_2)
+            .unwrap_or(DJ_NEUTRAL_FILTER_Q)
             .clamp(0.5, 10.0);
 
         if let Some(ref sem) = curves.filter_cutoff_semantics {
@@ -441,7 +525,7 @@ impl DeckChain {
             dw += cfg
                 .dry_wet
                 .as_ref()
-                .and_then(|c| eval_curves(c, 1.0))
+                .and_then(eval_curves_at_end)
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0);
         }
@@ -449,7 +533,7 @@ impl DeckChain {
             dw += cfg
                 .dry_wet
                 .as_ref()
-                .and_then(|c| eval_curves(c, 1.0))
+                .and_then(eval_curves_at_end)
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0);
         }
@@ -540,6 +624,13 @@ pub struct TransitionProcessor {
     /// Last post-EQ/filter/volume dry Deck A frame for smooth fade-out at `u = 1.0`.
     deck_a_last_dry: [f64; 2],
     deck_a_dry_fade: Option<DeckADryFade>,
+    /// Smooth DJ overlap bus headroom trim (in `[OVERLAP_TRIM_MIN, 1.0]`, exact `1.0` on
+    /// single-deck, quiet-intro, and S-curve overlaps so full dual-deck overlaps stay level).
+    overlap_trim: f64,
+    overlap_trim_coeff: f64,
+    deck_a_env_sq: f64,
+    deck_b_env_sq: f64,
+    deck_env_coeff: f64,
     phase: EnginePhase,
     fx_tail: Option<FxTailState>,
 }
@@ -606,6 +697,11 @@ impl TransitionProcessor {
             deck_a_eof_declick_rem: 0,
             deck_a_last_dry: [0.0, 0.0],
             deck_a_dry_fade: None,
+            overlap_trim: 1.0,
+            overlap_trim_coeff: (-1.0 / (0.200 * f64::from(SAMPLE_RATE))).exp(),
+            deck_a_env_sq: 0.0,
+            deck_b_env_sq: 0.0,
+            deck_env_coeff: (-1.0 / (0.100 * f64::from(SAMPLE_RATE))).exp(),
             phase: EnginePhase::ActiveOverlap,
             fx_tail: None,
         }
@@ -740,6 +836,33 @@ impl TransitionProcessor {
             EnginePhase::FxTail { cursor_frame } => cursor_frame as f64,
             EnginePhase::Done { next_b_frame } => next_b_frame as f64,
         }
+    }
+
+    /// Peek up to `max_frames` of untouched raw Deck B continuation PCM starting at the current
+    /// exit frame without consuming `raw_b_buf` (used by `TransitionLimiter::flush` to anticipate
+    /// continuation peaks across the transition exit boundary).
+    pub fn peek_deck_b_continuation(&self, max_frames: usize) -> Vec<f64> {
+        let next_frame = match self.phase {
+            EnginePhase::Done { next_b_frame } => next_b_frame,
+            EnginePhase::FxTail { cursor_frame } => cursor_frame,
+            EnginePhase::ExitBlend {
+                anchor_frame, pos, ..
+            } => anchor_frame + pos as u64,
+            EnginePhase::ActiveOverlap => self.deck_b_source_frame().round().max(0.0) as u64,
+        };
+        let Some(offset) = next_frame.checked_sub(self.raw_b_start_frame) else {
+            return Vec::new();
+        };
+        let start_sample = (offset as usize) * CHANNELS;
+        if start_sample >= self.raw_b_buf.len() {
+            return Vec::new();
+        }
+        let avail_samples = (self.raw_b_buf.len() - start_sample).min(max_frames * CHANNELS);
+        let mut peek = Vec::with_capacity(avail_samples);
+        for i in 0..avail_samples {
+            peek.push(self.raw_b_buf[start_sample + i]);
+        }
+        peek
     }
 
     /// Drain remaining dry Deck B samples starting at the exact frame following the
@@ -936,7 +1059,7 @@ impl TransitionProcessor {
             return [0.0, 0.0];
         };
 
-        let mut tail = self.deck_a.process_fx([0.0, 0.0], 1.0);
+        let mut tail = self.deck_a.process_fx_tail();
         state.frames_rendered += 1;
 
         if self.deck_a.fx_tail_rms() < FX_TAIL_SILENCE_RMS {
@@ -993,9 +1116,11 @@ impl TransitionProcessor {
             || self.deck_b.has_eq
             || self.deck_b.has_filter
             || self.deck_b.has_fx;
+        let needs_trim_release = self.overlap_trim < 1.0 - 1e-4;
         let has_raw_b = self.read_raw_b_frame(anchor_frame).is_some();
 
-        if (has_raw_b || !self.deck_b_eof) && (needs_deck_b_blend || self.deck_a_dry_fade.is_some())
+        if (has_raw_b || !self.deck_b_eof)
+            && (needs_deck_b_blend || self.deck_a_dry_fade.is_some() || needs_trim_release)
         {
             if needs_deck_b_blend {
                 self.deck_b.set_ratio(1.0);
@@ -1149,12 +1274,24 @@ impl TransitionProcessor {
                     let alpha = theta.sin().powi(2);
                     (1.0 - alpha, alpha)
                 };
-                [wet_b[0] * w_wet + dry[0] * w_dry, wet_b[1] * w_wet + dry[1] * w_dry]
+                // Apply residual `overlap_trim` to the fading `wet_b` branch so bus gain glides
+                // smoothly from `overlap_trim` back to exact `1.0` across ExitBlend.
+                let t_wet = self.overlap_trim;
+                [
+                    wet_b[0] * t_wet * w_wet + dry[0] * w_dry,
+                    wet_b[1] * t_wet * w_wet + dry[1] * w_dry,
+                ]
             } else {
-                dry
+                let alpha = ((pos + 1) as f64 / total as f64 * FRAC_PI_2).sin().powi(2);
+                let g_trim = self.overlap_trim * (1.0 - alpha) + alpha;
+                [dry[0] * g_trim, dry[1] * g_trim]
             };
 
-            let dry_a = self.step_deck_a_dry_fade();
+            let dry_a_raw = self.step_deck_a_dry_fade();
+            let dry_a = [
+                dry_a_raw[0] * self.overlap_trim,
+                dry_a_raw[1] * self.overlap_trim,
+            ];
             let tail_a = self.step_deck_a_fx_tail();
             let mut mixed = [
                 b_part[0] + dry_a[0] + tail_a[0],
@@ -1387,10 +1524,13 @@ impl TransitionProcessor {
 
             // Click-free blend from dry Deck A into stretched/filtered Deck A over the first ~20 ms.
             let mut wet_a = a;
-            if self.deck_a.has_eq {
-                let eq_gains = self.deck_a.evaluate_eq_gains(u);
-                wet_a = self.deck_a.eq.process(wet_a, eq_gains);
-            }
+            let eq_gains_a = if self.deck_a.has_eq {
+                let g = self.deck_a.evaluate_eq_gains(u);
+                wet_a = self.deck_a.eq.process(wet_a, g);
+                g
+            } else {
+                [1.0, 1.0, 1.0]
+            };
             if self.deck_a.has_filter {
                 let (mode, hz, q) = self.deck_a.evaluate_filter(u);
                 wet_a = self.deck_a.filter.process(wet_a, mode, hz, q);
@@ -1438,10 +1578,13 @@ impl TransitionProcessor {
                 }
                 self.recent_stretched_b.push_back(0.5 * (b[0] + b[1]));
             }
-            if self.deck_b.has_eq {
-                let eq_gains = self.deck_b.evaluate_eq_gains(u);
-                b = self.deck_b.eq.process(b, eq_gains);
-            }
+            let eq_gains_b = if self.deck_b.has_eq {
+                let g = self.deck_b.evaluate_eq_gains(u);
+                b = self.deck_b.eq.process(b, g);
+                g
+            } else {
+                [1.0, 1.0, 1.0]
+            };
             if self.deck_b.has_filter {
                 let (mode, hz, q) = self.deck_b.evaluate_filter(u);
                 b = self.deck_b.filter.process(b, mode, hz, q);
@@ -1453,8 +1596,39 @@ impl TransitionProcessor {
                 b = self.deck_b.process_fx(b, u);
             }
 
-            let mut sum_l = a[0] + b[0];
-            let mut sum_r = a[1] + b[1];
+            // Smooth DJ overlap bus trim: gently pulls down up to -2 dB ONLY when both decks
+            // simultaneously carry audible musical energy under > 0 dB dual-deck automation
+            // curves (vol7/vol5/vol9/vol10), staying exact 0.0 dB on quiet intros, single-deck
+            // segments, and equal-power / S-curve (vol6) crossfades.
+            let inst_a_sq = 0.5 * (a[0] * a[0] + a[1] * a[1]);
+            let inst_b_sq = 0.5 * (b[0] * b[0] + b[1] * b[1]);
+            self.deck_a_env_sq =
+                self.deck_env_coeff * self.deck_a_env_sq + (1.0 - self.deck_env_coeff) * inst_a_sq;
+            self.deck_b_env_sq =
+                self.deck_env_coeff * self.deck_b_env_sq + (1.0 - self.deck_env_coeff) * inst_b_sq;
+
+            let deck_energy = |eq: [f64; 3]| -> f64 {
+                let lo = eq[0].clamp(0.0, 1.0);
+                let mid = eq[1].clamp(0.0, 1.0);
+                let hi = eq[2].clamp(0.0, 1.0);
+                (0.35 * lo * lo + 0.45 * mid * mid + 0.20 * hi * hi).clamp(0.0, 1.0)
+            };
+            let combined_curve_power =
+                vol_a * vol_a * deck_energy(eq_gains_a) + vol_b * vol_b * deck_energy(eq_gains_b);
+            let env_sum = self.deck_a_env_sq + self.deck_b_env_sq;
+            let env_max = self.deck_a_env_sq.max(self.deck_b_env_sq);
+            let target_trim = if combined_curve_power > 1.0 + 1e-6 && env_sum > 1e-6 {
+                let curve_trim = 1.0 / combined_curve_power.sqrt();
+                let audio_trim = (env_max / env_sum).sqrt();
+                curve_trim.max(audio_trim).clamp(OVERLAP_TRIM_MIN, 1.0)
+            } else {
+                1.0
+            };
+            self.overlap_trim =
+                self.overlap_trim_coeff * self.overlap_trim + (1.0 - self.overlap_trim_coeff) * target_trim;
+
+            let mut sum_l = (a[0] + b[0]) * self.overlap_trim;
+            let mut sum_r = (a[1] + b[1]) * self.overlap_trim;
 
             if let Some(ref mut rem) = self.abort_fade_remaining {
                 if *rem == 0 {
@@ -2764,6 +2938,74 @@ mod tests {
         assert!(
             max_step < 0.05,
             "non-zero Deck A at u=1.0 produced hard step {max_step:.4} (expected smooth fade)"
+        );
+    }
+
+    #[test]
+    fn terminal_step_reverb_curve_triggers_post_overlap_tail() {
+        let fs = SAMPLE_RATE as usize;
+        let dur_frames = fs as u64; // 1.0 s overlap
+        let mut a = Vec::with_capacity(fs * 2 * CHANNELS);
+        for i in 0..(fs * 2) {
+            let s = 0.4 * (2.0 * PI * 440.0 * i as f64 / f64::from(SAMPLE_RATE)).sin();
+            a.push(s);
+            a.push(s);
+        }
+        let b = vec![0.0_f64; fs * 8 * CHANNELS];
+
+        let mut spec = TransitionSpec::equal_power_crossfade(0, 0, dur_frames);
+        // Zero-width terminal step `[1.0, 1.0]: 0.00075 -> 0.148` (real captured Spotify pattern).
+        spec.out_curves.reverb = Some(super::super::spec::ReverbCurves {
+            dry_wet: Some(AutomationCurves {
+                curves: vec![
+                    AutomationCurve::linear(
+                        vec![
+                            CurvePoint { x: 0.0, y: 0.0 },
+                            CurvePoint { x: 1.0, y: 0.00075 },
+                        ],
+                        0.5,
+                        1.0,
+                    ),
+                    AutomationCurve::linear(
+                        vec![
+                            CurvePoint { x: 0.0, y: 0.00075 },
+                            CurvePoint { x: 1.0, y: 0.148 },
+                        ],
+                        1.0,
+                        1.0,
+                    ),
+                ],
+                minimum: 0.0,
+                maximum: 1.0,
+            }),
+            decay_time_ms: Some(AutomationCurves {
+                curves: vec![AutomationCurve::linear(
+                    vec![
+                        CurvePoint { x: 0.0, y: 3000.0 },
+                        CurvePoint { x: 1.0, y: 3000.0 },
+                    ],
+                    0.0,
+                    1.0,
+                )],
+                minimum: 100.0,
+                maximum: 15_000.0,
+            }),
+            ..Default::default()
+        });
+
+        let out = run_offline(spec, &a, &b);
+        let total_frames = out.len() / CHANNELS;
+        assert!(
+            total_frames > dur_frames as usize + fs / 2,
+            "terminal [1.0, 1.0] reverb step must trigger post-overlap FX tail: total_frames={total_frames}"
+        );
+        let tail_start = (dur_frames as usize + 2000) * CHANNELS;
+        let tail_peak = out[tail_start..tail_start + 4096 * CHANNELS]
+            .iter()
+            .fold(0.0_f64, |m, &x| m.max(x.abs()));
+        assert!(
+            tail_peak > 0.005,
+            "terminal-step reverb tail must remain audible after u=1.0: peak={tail_peak}"
         );
     }
 }

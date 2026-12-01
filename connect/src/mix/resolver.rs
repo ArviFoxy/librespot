@@ -2380,13 +2380,17 @@ mod tests {
         );
         assert_eq!(eq_end.role, Some(SpecialRole::Kill));
 
-        // Resonance semantics: 0.5 -> neutral Butterworth Q (~0.7071).
+        // Resonance semantics: 0.5 -> DJ neutral Q (~1.35).
         let res_sem = spec.out_curves.filter_resonance_semantics.as_ref().unwrap();
         let res_val = apply_semantics(
             eval_curves(spec.out_curves.filter_resonance.as_ref().unwrap(), 0.5).unwrap(),
             res_sem,
         );
-        assert!((res_val.numeric.unwrap() - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        assert!(
+            (res_val.numeric.unwrap() - librespot_playback::mix::filters::DJ_NEUTRAL_FILTER_Q)
+                .abs()
+                < 1e-6
+        );
 
         // Pair consistency guard: mismatched `audio.fade_overlap` (e.g. queued track) must reject.
         map_b.insert("audio.fade_overlap".to_string(), "14656".to_string());

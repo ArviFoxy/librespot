@@ -295,13 +295,24 @@ impl TptShelfBell {
     }
 }
 
-/// 3-band stereo TPT shelving/bell EQ (gains specified in linear ratio, converted to dB).
+/// Default DJ resonance Q for stage 1 of [`DeckFilter`] when a curve's resonance knob is at
+/// neutral `0.5` (or absent): paired with a Butterworth stage 2 (`Q = 1/sqrt(2)`), this produces
+/// a warm ~`+1.84 dB` resonant shoulder and clean 24 dB/oct rolloff characteristic of club mixers.
+pub const DJ_NEUTRAL_FILTER_Q: f64 = 1.35;
+
+/// 3-band stereo TPT shelving/bell EQ (gains specified in linear ratio, smoothed linearly).
+///
+/// The low band cascades two 2nd-order TPT low shelves at `low_hz * 0.5` (~100 Hz) taking half
+/// the dB gain each: this reproduces an LR4 24 dB/oct bass kill (`-24 dB @ 100 Hz`, `-5.9 dB @ 200 Hz`,
+/// `-1.5 dB @ 300 Hz`) so vocals and snare stay full during bass swaps, while remaining an exact
+/// algebraic identity (`H(z) = 1`) at unity `0 dB`.
 #[derive(Debug, Clone)]
 pub struct TptShelving3Band {
-    low: TptShelfBell,
+    low1: TptShelfBell,
+    low2: TptShelfBell,
     mid: TptShelfBell,
     high: TptShelfBell,
-    gains_db: [f64; 3],
+    gains_lin: [f64; 3],
     smooth_coeff: f64,
 }
 
@@ -316,31 +327,46 @@ impl TptShelving3Band {
         high_hz: f64,
         initial_linear_gains: [f64; 3],
     ) -> Self {
-        let q = std::f64::consts::FRAC_1_SQRT_2;
+        let shelf_q = std::f64::consts::FRAC_1_SQRT_2;
+        // Wider mid bell (`Q = 0.5`) joins smoothly with the 2.5 kHz high shelf without a
+        // 3 kHz vocal-presence ridge on `eq1` mid+high cuts.
+        let mid_q = 0.5;
         let smooth_coeff = (-1.0 / (0.003 * f64::from(SAMPLE_RATE))).exp();
-        let gains_db = initial_linear_gains.map(|lin| {
-            if !lin.is_finite() {
-                0.0
-            } else if lin <= 1e-4 {
-                -48.0
+        let low_shelf_hz = (low_hz * 0.5).max(30.0);
+        let gains_lin = initial_linear_gains.map(|lin| {
+            if lin.is_finite() {
+                lin.clamp(0.0, 4.0)
             } else {
-                (20.0 * lin.log10()).clamp(-48.0, 12.0)
+                1.0
             }
         });
         Self {
-            low: TptShelfBell::new(low_hz, q),
-            mid: TptShelfBell::new(mid_hz, q),
-            high: TptShelfBell::new(high_hz, q),
-            gains_db,
+            low1: TptShelfBell::new(low_shelf_hz, shelf_q),
+            low2: TptShelfBell::new(low_shelf_hz, shelf_q),
+            mid: TptShelfBell::new(mid_hz, mid_q),
+            high: TptShelfBell::new(high_hz, shelf_q),
+            gains_lin,
             smooth_coeff,
         }
     }
 
     pub fn reset(&mut self) {
-        self.low.reset();
+        self.low1.reset();
+        self.low2.reset();
         self.mid.reset();
         self.high.reset();
-        self.gains_db = [0.0; 3];
+        self.gains_lin = [1.0; 3];
+    }
+
+    #[inline]
+    fn lin_to_db(lin: f64) -> f64 {
+        if (lin - 1.0).abs() < 1e-12 {
+            0.0
+        } else if lin <= 1e-4 {
+            -48.0
+        } else {
+            (20.0 * lin.log10()).clamp(-48.0, 12.0)
+        }
     }
 
     #[inline]
@@ -349,19 +375,21 @@ impl TptShelving3Band {
             if frame[0].is_finite() { frame[0] } else { 0.0 },
             if frame[1].is_finite() { frame[1] } else { 0.0 },
         ];
-        for (g_db, &lin) in self.gains_db.iter_mut().zip(target_linear.iter()) {
-            let target_db = if !lin.is_finite() {
-                0.0
-            } else if lin <= 1e-4 {
-                -48.0
+        for (g_lin, &target) in self.gains_lin.iter_mut().zip(target_linear.iter()) {
+            let clamped = if target.is_finite() {
+                target.clamp(0.0, 4.0)
             } else {
-                (20.0 * lin.log10()).clamp(-48.0, 12.0)
+                1.0
             };
-            *g_db = self.smooth_coeff * *g_db + (1.0 - self.smooth_coeff) * target_db;
+            *g_lin = self.smooth_coeff * *g_lin + (1.0 - self.smooth_coeff) * clamped;
         }
-        let f = self.low.process_low_shelf(frame, self.gains_db[0]);
-        let f = self.mid.process_bell(f, self.gains_db[1]);
-        self.high.process_high_shelf(f, self.gains_db[2])
+        let low_half_db = Self::lin_to_db(self.gains_lin[0]) * 0.5;
+        let mid_db = Self::lin_to_db(self.gains_lin[1]);
+        let high_db = Self::lin_to_db(self.gains_lin[2]);
+        let f = self.low1.process_low_shelf(frame, low_half_db);
+        let f = self.low2.process_low_shelf(f, low_half_db);
+        let f = self.mid.process_bell(f, mid_db);
+        self.high.process_high_shelf(f, high_db)
     }
 }
 
@@ -411,11 +439,15 @@ impl DeckEq {
     }
 }
 
-/// Modulated stereo low-pass / high-pass filter with per-sample log-cutoff smoothing
-/// and click-free bypass crossfading.
+/// Modulated 4-pole (24 dB/oct) stereo low-pass / high-pass DJ filter with per-sample
+/// log-cutoff smoothing and click-free bypass crossfading.
+///
+/// Stage 1 carries the target resonance `Q` while Stage 2 runs at Butterworth `Q = 1/sqrt(2)`,
+/// delivering a clean 24 dB/oct DJ rolloff with smooth resonant character and guaranteed stability.
 #[derive(Debug, Clone)]
 pub struct DeckFilter {
-    svf: TptSvf2,
+    svf1: TptSvf2,
+    svf2: TptSvf2,
     mode: FilterMode,
     log_cutoff: f64,
     q: f64,
@@ -426,7 +458,7 @@ pub struct DeckFilter {
 
 impl DeckFilter {
     pub fn new() -> Self {
-        Self::new_primed(FilterMode::Bypass, 1000.0, std::f64::consts::FRAC_1_SQRT_2)
+        Self::new_primed(FilterMode::Bypass, 1000.0, DJ_NEUTRAL_FILTER_Q)
     }
 
     /// Construct a filter primed directly at `(initial_mode, initial_cutoff_hz, initial_q)`
@@ -446,11 +478,12 @@ impl DeckFilter {
         let q = if initial_q.is_finite() {
             initial_q.clamp(0.5, 10.0)
         } else {
-            std::f64::consts::FRAC_1_SQRT_2
+            DJ_NEUTRAL_FILTER_Q
         };
         let active = initial_mode != FilterMode::Bypass;
         Self {
-            svf: TptSvf2::new(fc, q),
+            svf1: TptSvf2::new(fc, q),
+            svf2: TptSvf2::new(fc, std::f64::consts::FRAC_1_SQRT_2),
             mode: initial_mode,
             log_cutoff: fc.ln(),
             q,
@@ -461,7 +494,8 @@ impl DeckFilter {
     }
 
     pub fn reset(&mut self) {
-        self.svf.reset();
+        self.svf1.reset();
+        self.svf2.reset();
         self.mode = FilterMode::Bypass;
         self.wet = 0.0;
     }
@@ -502,7 +536,8 @@ impl DeckFilter {
         } else {
             if self.mode == FilterMode::Bypass || self.wet <= 1e-3 {
                 if self.mode != target_mode {
-                    self.svf.reset();
+                    self.svf1.reset();
+                    self.svf2.reset();
                 }
                 self.mode = target_mode;
                 self.log_cutoff = fc.ln();
@@ -515,7 +550,8 @@ impl DeckFilter {
         if self.wet < 1e-6 && target_mode == FilterMode::Bypass {
             self.wet = 0.0;
             self.mode = FilterMode::Bypass;
-            self.svf.reset();
+            self.svf1.reset();
+            self.svf2.reset();
             return frame;
         }
 
@@ -526,11 +562,20 @@ impl DeckFilter {
                 self.cutoff_smooth * self.log_cutoff + (1.0 - self.cutoff_smooth) * fc.ln();
             self.q = self.cutoff_smooth * self.q + (1.0 - self.cutoff_smooth) * q;
         }
-        self.svf.set_params(self.log_cutoff.exp(), self.q);
+        let smoothed_fc = self.log_cutoff.exp();
+        self.svf1.set_params(smoothed_fc, self.q);
+        self.svf2
+            .set_params(smoothed_fc, std::f64::consts::FRAC_1_SQRT_2);
 
         let filtered = match self.mode {
-            FilterMode::LowPass => self.svf.process_lowpass(frame),
-            FilterMode::HighPass => self.svf.process_highpass(frame),
+            FilterMode::LowPass => {
+                let s1 = self.svf1.process_lowpass(frame);
+                self.svf2.process_lowpass(s1)
+            }
+            FilterMode::HighPass => {
+                let s1 = self.svf1.process_highpass(frame);
+                self.svf2.process_highpass(s1)
+            }
             FilterMode::Bypass => frame,
         };
 
@@ -781,10 +826,57 @@ mod tests {
     }
 
     #[test]
+    fn eq_low_kill_preserves_mids_and_eq1_cuts_stay_flat_through_vocal_presence() {
+        // 1. Cascaded 2x 100 Hz TPT low-shelf bass kill must match LR4's 24 dB/oct curve:
+        //    deep kill at <= 100 Hz while leaving vocal fundamentals & snare body (>= 300 Hz) full!
+        let measure_kill = |hz: f64| -> f64 {
+            let mut eq = TptShelving3Band::new_primed(200.0, 1000.0, 2500.0, [0.0, 1.0, 1.0]);
+            steady_state_gain_db(hz, |x| eq.process_linear_gains(x, [0.0, 1.0, 1.0]))
+        };
+        let db_40 = measure_kill(40.0);
+        let db_100 = measure_kill(100.0);
+        let db_200 = measure_kill(200.0);
+        let db_300 = measure_kill(300.0);
+        let db_400 = measure_kill(400.0);
+        assert!(db_40 < -40.0, "40 Hz sub must be killed: {db_40:.2} dB");
+        assert!(db_100 < -23.0, "100 Hz bass must be killed: {db_100:.2} dB");
+        assert!(
+            db_200 > -7.0 && db_200 < -4.5,
+            "200 Hz crossover expected ~-5.9 dB, got {db_200:.2} dB"
+        );
+        assert!(
+            db_300 > -2.0,
+            "300 Hz snare/vocal body hollowed out: {db_300:.2} dB"
+        );
+        assert!(
+            db_400 > -0.7,
+            "400 Hz lower mids hollowed out: {db_400:.2} dB"
+        );
+
+        // 2. eq1 mid+high cut (raw 0.2 -> linear 0.4, -7.96 dB) must stay flat across 1..8 kHz
+        //    with no +4 dB vocal-presence ridge at 3 kHz.
+        let mut eq1_dbs = Vec::new();
+        for &hz in &[1000.0, 2000.0, 3000.0, 4000.0, 8000.0] {
+            let mut eq = TptShelving3Band::new_primed(200.0, 1000.0, 2500.0, [1.0, 0.4, 0.4]);
+            let db = steady_state_gain_db(hz, |x| eq.process_linear_gains(x, [1.0, 0.4, 0.4]));
+            eq1_dbs.push((hz, db));
+        }
+        let min_db = eq1_dbs.iter().map(|&(_, d)| d).fold(f64::INFINITY, f64::min);
+        let max_db = eq1_dbs
+            .iter()
+            .map(|&(_, d)| d)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            max_db - min_db < 2.0,
+            "eq1 mid+high cut left vocal-presence ridge across 1..8 kHz: {eq1_dbs:?}"
+        );
+    }
+
+    #[test]
     fn deck_filter_analytical_lp_hp_resonance_bypass_freeze_and_mode_flip() {
         let butterworth_q = std::f64::consts::FRAC_1_SQRT_2;
 
-        // 1. Settled 2-pole Butterworth LowPass at 1 kHz: -3.01 dB at fc, 12 dB/oct stopband.
+        // 1. Settled 4-pole Linkwitz-Riley (Q1 = Q2 = 0.7071) LowPass at 1 kHz: -6.02 dB at fc, 24 dB/oct stopband.
         let mut lp = DeckFilter::new();
         let lp_pass = steady_state_gain_db(100.0, |x| {
             lp.process(x, FilterMode::LowPass, 1000.0, butterworth_q)
@@ -798,12 +890,12 @@ mod tests {
         let lp_4x = steady_state_gain_db(4000.0, |x| {
             lp.process(x, FilterMode::LowPass, 1000.0, butterworth_q)
         });
-        assert!(lp_pass.abs() < 0.15, "LP passband={lp_pass:.2} dB");
-        assert!((lp_fc - (-3.01)).abs() < 0.2, "LP fc={lp_fc:.2} dB");
-        assert!((lp_2x - (-12.3)).abs() < 0.5, "LP 2*fc={lp_2x:.2} dB");
-        assert!((lp_4x - (-24.1)).abs() < 0.8, "LP 4*fc={lp_4x:.2} dB");
+        assert!(lp_pass.abs() < 0.2, "LP passband={lp_pass:.2} dB");
+        assert!((lp_fc - (-6.02)).abs() < 0.25, "LP fc={lp_fc:.2} dB");
+        assert!((lp_2x - (-24.6)).abs() < 0.8, "LP 2*fc={lp_2x:.2} dB");
+        assert!((lp_4x - (-48.2)).abs() < 1.2, "LP 4*fc={lp_4x:.2} dB");
 
-        // 2. Settled 2-pole Butterworth HighPass at 1 kHz: symmetric response.
+        // 2. Settled 4-pole Linkwitz-Riley HighPass at 1 kHz: symmetric response.
         let mut hp = DeckFilter::new();
         let hp_pass = steady_state_gain_db(8000.0, |x| {
             hp.process(x, FilterMode::HighPass, 1000.0, butterworth_q)
@@ -814,17 +906,32 @@ mod tests {
         let hp_half = steady_state_gain_db(500.0, |x| {
             hp.process(x, FilterMode::HighPass, 1000.0, butterworth_q)
         });
-        assert!(hp_pass.abs() < 0.15, "HP passband={hp_pass:.2} dB");
-        assert!((hp_fc - (-3.01)).abs() < 0.2, "HP fc={hp_fc:.2} dB");
-        assert!((hp_half - (-12.3)).abs() < 0.5, "HP fc/2={hp_half:.2} dB");
+        assert!(hp_pass.abs() < 0.2, "HP passband={hp_pass:.2} dB");
+        assert!((hp_fc - (-6.02)).abs() < 0.25, "HP fc={hp_fc:.2} dB");
+        assert!((hp_half - (-24.6)).abs() < 0.8, "HP fc/2={hp_half:.2} dB");
 
-        // 3. Exact resonant peak law: at Q = 4.0, |H_LP(fc)| ~= +12.04 dB.
+        // 3. Resonant peak law: at Q1 = 4.0 + Butterworth Q2, |H(fc)| ~= 20*log10(4/sqrt(2)) = +9.03 dB.
         let mut res = DeckFilter::new();
         let peak_db =
             steady_state_gain_db(1000.0, |x| res.process(x, FilterMode::LowPass, 1000.0, 4.0));
+        let expected_q4_db = 20.0 * (4.0 * butterworth_q).log10();
         assert!(
-            (peak_db - 20.0 * 4.0_f64.log10()).abs() < 0.4,
-            "resonant peak at Q=4 got {peak_db:.2} dB"
+            (peak_db - expected_q4_db).abs() < 0.5,
+            "resonant peak at Q=4 got {peak_db:.2} dB (expected ~{expected_q4_db:.2} dB)"
+        );
+
+        // 3b. DJ neutral resonance (`DJ_NEUTRAL_FILTER_Q`) gives a gentle +1.0..+2.5 dB shoulder.
+        let mut max_dj_db = f64::NEG_INFINITY;
+        for &probe_hz in &[600.0, 700.0, 780.0, 840.0, 900.0, 1000.0] {
+            let mut dj = DeckFilter::new();
+            let db = steady_state_gain_db(probe_hz, |x| {
+                dj.process(x, FilterMode::LowPass, 1000.0, DJ_NEUTRAL_FILTER_Q)
+            });
+            max_dj_db = max_dj_db.max(db);
+        }
+        assert!(
+            (1.0..=2.5).contains(&max_dj_db),
+            "DJ neutral Q shoulder peak out of warm club-mixer range: {max_dj_db:+.2} dB"
         );
 
         // 4. Bypass cutoff-freeze regression: engaging LP wide open at 18 kHz and then switching

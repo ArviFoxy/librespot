@@ -49,14 +49,8 @@ pub fn eval_curve(curve: &AutomationCurve, u: f64) -> Option<f64> {
         return None;
     }
 
-    // Points are typically defined in the curve's x-coordinate (either [0, 1] or [start, end]).
-    let x = if curve.points.first().is_some_and(|p| p.x >= curve.start)
-        && curve.points.last().is_some_and(|p| p.x <= curve.end)
-        && span > 0.0
-        && (curve.start > 0.0 || curve.end < 1.0)
-    {
-        u
-    } else if span > 0.0 {
+    // Points are defined in local `[0, 1]` curve coordinates across `[curve.start, curve.end]`.
+    let x = if span > 0.0 {
         ((u - curve.start) / span).clamp(0.0, 1.0)
     } else {
         u.clamp(0.0, 1.0)
@@ -206,6 +200,33 @@ pub fn eval_curves(curves: &AutomationCurves, u: f64) -> Option<f64> {
         raw
     };
     Some(clamped)
+}
+
+/// Evaluate the right-continuous terminal value of `curves` at `u = 1.0` (picking the *last*
+/// segment covering `1.0`, so zero-width boundary steps like `[1.0, 1.0] 0.00075 -> 0.148`
+/// resolve to their post-step value `0.148`).
+pub fn eval_curves_at_end(curves: &AutomationCurves) -> Option<f64> {
+    for c in curves.curves.iter().rev() {
+        if c.points.is_empty() {
+            continue;
+        }
+        let span = c.end - c.start;
+        let covers_end = if span > 0.0 {
+            1.0 >= c.start && 1.0 <= c.end
+        } else {
+            (1.0 - c.start).abs() <= 1e-9
+        };
+        if covers_end {
+            let raw = c.points[c.points.len() - 1].y;
+            let clamped = if curves.maximum > curves.minimum {
+                raw.clamp(curves.minimum, curves.maximum)
+            } else {
+                raw
+            };
+            return Some(clamped);
+        }
+    }
+    eval_curves(curves, 1.0)
 }
 
 /// Map a raw automation value through [`ValueSemantics`].
@@ -584,5 +605,47 @@ mod tests {
         };
         assert!((eval_curves(&with_zero_span, 0.0).unwrap() - 0.1).abs() < 1e-12);
         assert!((eval_curves(&with_zero_span, 0.5).unwrap() - 0.9).abs() < 1e-12);
+    }
+
+    #[test]
+    fn curve_terminal_step_at_end_resolves_post_step_value() {
+        // Real captured Spotify reverb slam pattern:
+        // `[0.5, 1.0]: 0 -> 0.00075 | [1.0, 1.0]: 0.00075 -> 0.148`
+        let slam = AutomationCurves {
+            curves: vec![
+                AutomationCurve::linear(
+                    vec![
+                        CurvePoint { x: 0.0, y: 0.0 },
+                        CurvePoint { x: 1.0, y: 0.00075 },
+                    ],
+                    0.5,
+                    1.0,
+                ),
+                AutomationCurve::linear(
+                    vec![
+                        CurvePoint { x: 0.0, y: 0.00075 },
+                        CurvePoint { x: 1.0, y: 0.148 },
+                    ],
+                    1.0,
+                    1.0,
+                ),
+            ],
+            minimum: 0.0,
+            maximum: 1.0,
+        };
+        assert!((eval_curves_at_end(&slam).unwrap() - 0.148).abs() < 1e-12);
+
+        // Local [0, 1] points on [0.0, 0.5] must not be misclassified as absolute-x.
+        let local_half = AutomationCurve::linear(
+            vec![
+                CurvePoint { x: 0.0, y: 0.0 },
+                CurvePoint { x: 0.5, y: 0.8 },
+                CurvePoint { x: 1.0, y: 1.0 },
+            ],
+            0.0,
+            0.5,
+        );
+        // At u = 0.25 (midpoint of [0, 0.5]), local x = 0.5 -> y = 0.8.
+        assert!((eval_curve(&local_half, 0.25).unwrap() - 0.8).abs() < 1e-12);
     }
 }

@@ -283,7 +283,7 @@ impl Default for EqTopology {
         Self::TptShelving {
             low_hz: 200.0,
             mid_hz: 1000.0,
-            high_hz: 4000.0,
+            high_hz: 2500.0,
         }
     }
 }

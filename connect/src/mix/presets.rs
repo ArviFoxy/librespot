@@ -886,9 +886,10 @@ pub fn bipolar_eq_semantics() -> ValueSemantics {
 }
 
 /// Value semantics for Spotify's normalized `[0.0, 1.0]` filter resonance curves
-/// (`0.5` = neutral Butterworth `Q = 1/sqrt(2)`, `1.0` = resonant `Q = 3.0`).
+/// (`0.5` = warm DJ-mixer neutral `Q = DJ_NEUTRAL_FILTER_Q`, `1.0` = resonant `Q = 4.0`,
+/// log-mapped so resonance peaks progress smoothly in dB).
 pub fn bipolar_resonance_semantics() -> ValueSemantics {
-    let neutral_q = std::f64::consts::FRAC_1_SQRT_2;
+    let neutral_q = librespot_playback::mix::filters::DJ_NEUTRAL_FILTER_Q;
     ValueSemantics {
         output_unit: ValueUnit::Linear,
         special_cases: Vec::new(),
@@ -899,16 +900,16 @@ pub fn bipolar_resonance_semantics() -> ValueSemantics {
                 output_start: 0.5,
                 output_end: neutral_q,
                 output_mode: None,
-                interpolation: SegmentInterpolation::Linear,
+                interpolation: SegmentInterpolation::SignedGeometric,
                 easing: SegmentEasing::None,
             },
             InterpolationSegment {
                 raw_start: 0.5,
                 raw_end: 1.0,
                 output_start: neutral_q,
-                output_end: 3.0,
+                output_end: 4.0,
                 output_mode: None,
-                interpolation: SegmentInterpolation::Linear,
+                interpolation: SegmentInterpolation::SignedGeometric,
                 easing: SegmentEasing::None,
             },
         ]),

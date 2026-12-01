@@ -11,6 +11,7 @@ pub(crate) mod driver;
 pub mod engine;
 pub mod filters;
 pub mod fx;
+pub mod limiter;
 pub mod spec;
 pub mod stretch;
 

@@ -7,9 +7,12 @@
 
 use crate::{
     NUM_CHANNELS, SAMPLE_RATE,
-    config::PlayerConfig,
+    config::{NormalisationMethod, PlayerConfig},
     decoder::{AudioDecoder, AudioPacket},
-    mix::{TransitionProcessor, TransitionSpec},
+    mix::{
+        TransitionProcessor, TransitionSpec,
+        limiter::{LOOKAHEAD_FRAMES, TransitionLimiter},
+    },
     player::{MasterLimiter, apply_track_normalisation},
 };
 
@@ -117,6 +120,9 @@ pub struct ActiveTransition<M> {
     outgoing: TransitionDeck<M>,
     incoming: TransitionDeck<M>,
     processor: TransitionProcessor,
+    /// Dedicated 2 ms lookahead brickwall safety limiter used whenever Dynamic normalisation is
+    /// disabled, keeping upstream single-track `MasterLimiter` completely untouched.
+    transition_limiter: TransitionLimiter,
     committed: bool,
     paused: bool,
     deck_a_eof: bool,
@@ -142,6 +148,7 @@ impl<M> ActiveTransition<M> {
             outgoing,
             incoming,
             processor,
+            transition_limiter: TransitionLimiter::new(),
             committed: false,
             paused: false,
             deck_a_eof: false,
@@ -191,26 +198,28 @@ impl<M> ActiveTransition<M> {
     /// Position in milliseconds of the currently reported track (Deck A pre-commit, Deck B post-commit).
     pub fn reported_position_ms(&self) -> u32 {
         let frame = if self.committed {
-            self.processor.deck_b_source_frame()
+            self.deck_b_source_frame()
         } else {
-            self.processor.deck_a_source_frame()
+            self.deck_a_source_frame()
         };
         Self::frame_to_ms(frame)
     }
 
     /// Current incoming Deck B playback position in milliseconds.
     pub fn incoming_position_ms(&self) -> u32 {
-        Self::frame_to_ms(self.processor.deck_b_source_frame())
+        Self::frame_to_ms(self.deck_b_source_frame())
     }
 
-    /// Current audible source frame index of outgoing Deck A.
+    /// Current audible source frame index of outgoing Deck A (accounting for internal lookahead).
     pub fn deck_a_source_frame(&self) -> f64 {
-        self.processor.deck_a_source_frame()
+        (self.processor.deck_a_source_frame() - self.transition_limiter.buffered_frames() as f64)
+            .max(0.0)
     }
 
-    /// Current audible source frame index of incoming Deck B.
+    /// Current audible source frame index of incoming Deck B (accounting for internal lookahead).
     pub fn deck_b_source_frame(&self) -> f64 {
-        self.processor.deck_b_source_frame()
+        (self.processor.deck_b_source_frame() - self.transition_limiter.buffered_frames() as f64)
+            .max(0.0)
     }
 
     #[inline]
@@ -316,19 +325,48 @@ impl<M> ActiveTransition<M> {
         self.pump_deck_a(config);
         self.pump_deck_b(config);
 
-        let mut mixed = Vec::with_capacity(max_frames * CHANNELS);
-        let written = self.processor.render(max_frames, &mut mixed);
+        let use_transition_limiter =
+            !(config.normalisation && config.normalisation_method == NormalisationMethod::Dynamic);
+        let prime_needed = if use_transition_limiter {
+            (LOOKAHEAD_FRAMES - 1).saturating_sub(self.transition_limiter.buffered_frames())
+        } else {
+            0
+        };
+        let target_frames = max_frames + prime_needed;
+
+        let mut raw_mixed = Vec::with_capacity(target_frames * CHANNELS);
+        let written = self.processor.render(target_frames, &mut raw_mixed);
 
         // If priming needed more packets than the first pump batch, pump once more.
-        if written == 0 && !self.processor.is_complete() {
+        if written < target_frames && !self.processor.is_complete() {
             self.pump_deck_a(config);
             self.pump_deck_b(config);
-            let _ = self.processor.render(max_frames, &mut mixed);
+            let _ = self
+                .processor
+                .render(target_frames - written, &mut raw_mixed);
         }
 
-        if !mixed.is_empty() {
-            limiter.process_transition_post_mix(&mut mixed, config, volume);
-        }
+        let completed = self.processor.is_complete()
+            || (raw_mixed.is_empty() && self.deck_a_eof && self.deck_b_eof);
+
+        let samples = if use_transition_limiter {
+            let mut limited =
+                Vec::with_capacity((raw_mixed.len() / CHANNELS + LOOKAHEAD_FRAMES) * CHANNELS);
+            if !raw_mixed.is_empty() {
+                self.transition_limiter
+                    .process(&raw_mixed, volume, &mut limited);
+            }
+            if completed && self.transition_limiter.buffered_frames() > 0 {
+                let peek = self.processor.peek_deck_b_continuation(LOOKAHEAD_FRAMES);
+                self.transition_limiter.flush(&peek, volume, &mut limited);
+            }
+            limited
+        } else {
+            if !raw_mixed.is_empty() {
+                limiter.process_post_mix(&mut raw_mixed, config, volume);
+            }
+            raw_mixed
+        };
 
         let mut handoff_due_ms = None;
         if !self.committed && self.processor.take_handoff_due() {
@@ -336,16 +374,13 @@ impl<M> ActiveTransition<M> {
             handoff_due_ms = Some(self.incoming_position_ms());
         }
 
-        let completed = self.processor.is_complete()
-            || (mixed.is_empty() && self.deck_a_eof && self.deck_b_eof);
-
         if completed && !self.committed {
             self.committed = true;
             handoff_due_ms = Some(self.incoming_position_ms());
         }
 
         TransitionStep {
-            samples: mixed,
+            samples,
             handoff_due_ms,
             completed,
         }
@@ -363,22 +398,36 @@ impl<M> ActiveTransition<M> {
             return Vec::new();
         }
         self.processor.begin_abort_fade();
-        let mut out = Vec::with_capacity(1024 * CHANNELS);
+        let mut raw = Vec::with_capacity(1024 * CHANNELS);
         for _ in 0..8 {
             if self.processor.is_complete() {
                 break;
             }
             self.pump_deck_a(config);
             self.pump_deck_b(config);
-            let wrote = self.processor.render(256, &mut out);
+            let wrote = self.processor.render(256, &mut raw);
             if wrote == 0 {
                 break;
             }
         }
-        if !out.is_empty() {
-            limiter.process_transition_post_mix(&mut out, config, volume);
+        let use_transition_limiter =
+            !(config.normalisation && config.normalisation_method == NormalisationMethod::Dynamic);
+        if use_transition_limiter {
+            let mut limited =
+                Vec::with_capacity((raw.len() / CHANNELS + LOOKAHEAD_FRAMES) * CHANNELS);
+            if !raw.is_empty() {
+                self.transition_limiter.process(&raw, volume, &mut limited);
+            }
+            if self.transition_limiter.buffered_frames() > 0 {
+                self.transition_limiter.flush(&[], volume, &mut limited);
+            }
+            limited
+        } else {
+            if !raw.is_empty() {
+                limiter.process_post_mix(&mut raw, config, volume);
+            }
+            raw
         }
-        out
     }
 
     /// Consume the completed transition and return `(incoming_deck, next_dry_frame, continuation_pcm)`.
@@ -893,6 +942,72 @@ mod tests {
         assert!(
             (audible_a - rendered_frames as f64).abs() < 250.0,
             "audible_a={audible_a:.1} diverged from rendered={rendered_frames}"
+        );
+    }
+
+    #[test]
+    fn transition_limiter_brickwall_zero_latency_and_overlap_trim_in_active_transition() {
+        let cfg = PlayerConfig {
+            normalisation: false,
+            ..Default::default()
+        };
+        let mut master_limiter = MasterLimiter::new(&cfg);
+        let dur_frames = SAMPLE_RATE as u64; // 1.0 s full-level vol7 overlap
+
+        // Two loud full-scale decks summed at vol7 (both 1.0) with no normalisation.
+        let dec_a = SyntheticDecoder::sine(180.0, 0.92, SAMPLE_RATE as usize * 3, 1024);
+        let dec_b = SyntheticDecoder::sine(277.0, 0.92, SAMPLE_RATE as usize * 3, 1024);
+        let mut spec = TransitionSpec::equal_power_crossfade(0, 0, dur_frames);
+        let full_vol = crate::mix::AutomationCurves {
+            curves: vec![crate::mix::AutomationCurve::linear(
+                vec![
+                    crate::mix::CurvePoint { x: 0.0, y: 1.0 },
+                    crate::mix::CurvePoint { x: 1.0, y: 1.0 },
+                ],
+                0.0,
+                1.0,
+            )],
+            minimum: 0.0,
+            maximum: 1.0,
+        };
+        spec.out_curves.volume = Some(full_vol.clone());
+        spec.in_curves.volume = Some(full_vol);
+
+        let mut active = ActiveTransition::new(
+            TransitionDeck {
+                decoder: Box::new(dec_a),
+                normalisation_factor: 1.0,
+                meta: "a",
+            },
+            TransitionDeck {
+                decoder: Box::new(dec_b),
+                normalisation_factor: 1.0,
+                meta: "b",
+            },
+            spec,
+            &[],
+        );
+
+        let mut out = Vec::new();
+        let mut completed = false;
+        for _ in 0..1000 {
+            let step = active.step(&cfg, &mut master_limiter, 1.0, 512);
+            out.extend_from_slice(&step.samples);
+            if step.completed {
+                completed = true;
+                break;
+            }
+        }
+        assert!(completed);
+        let clipped = out.iter().filter(|&&s| s.abs() > 1.0).count();
+        assert_eq!(clipped, 0, "vol7 loud transition must emit 0 clipped samples");
+
+        // Zero latency shift: continuation frame must equal exact frames emitted!
+        let emitted_frames = (out.len() / CHANNELS) as u64;
+        let (_, next_frame, _) = active.into_incoming_continuation();
+        assert_eq!(
+            next_frame, emitted_frames,
+            "lookahead limiter shifted exit frame: emitted={emitted_frames}, next_frame={next_frame}"
         );
     }
 }
