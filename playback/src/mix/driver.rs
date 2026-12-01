@@ -1000,7 +1000,10 @@ mod tests {
         }
         assert!(completed);
         let clipped = out.iter().filter(|&&s| s.abs() > 1.0).count();
-        assert_eq!(clipped, 0, "vol7 loud transition must emit 0 clipped samples");
+        assert_eq!(
+            clipped, 0,
+            "vol7 loud transition must emit 0 clipped samples"
+        );
 
         // Zero latency shift: continuation frame must equal exact frames emitted!
         let emitted_frames = (out.len() / CHANNELS) as u64;

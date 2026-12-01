@@ -10,7 +10,7 @@ use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL, BASE64URL_NOPAD};
 use protobuf::Message;
 
 use crate::{
-    core::{Session, SpotifyId, SpotifyUri},
+    core::{Session, SpotifyId, SpotifyUri, spclient::ExtendedMetadataEntry},
     mix::{
         MixConfig, MixMode,
         presets::{
@@ -929,7 +929,8 @@ fn vocal_prob_at(va: &VocalActivity, sec: f64) -> f64 {
     (f64::from(va.vocal_activity_probabilities[idx as usize]) / 100.0).clamp(0.0, 1.0)
 }
 
-/// Estimate vocal clash energy `mean_u(v_a(sa + u * dur_a) * v_b(sb + u * dur_b))` over an overlap window.
+/// Estimate dense vocal clash energy `mean_u(v_a(sa + u * dur_a) * v_b(sb + u * dur_b))`
+/// over an overlap window (~50 ms integration step, eliminating 16-point aliasing score noise).
 pub fn vocal_clash_score_pair(
     va_a: Option<&VocalActivity>,
     va_b: Option<&VocalActivity>,
@@ -941,14 +942,18 @@ pub fn vocal_clash_score_pair(
     let (Some(a), Some(b)) = (va_a, va_b) else {
         return 0.0;
     };
-    const STEPS: usize = 16;
+    let span = dur_a_sec.max(dur_b_sec).max(0.0);
+    if span <= 0.0 {
+        return 0.0;
+    }
+    let steps = ((span / 0.05).ceil() as usize).clamp(32, 800);
     let mut sum = 0.0;
-    for i in 0..STEPS {
-        let u = (i as f64 + 0.5) / STEPS as f64;
+    for i in 0..steps {
+        let u = (i as f64 + 0.5) / steps as f64;
         sum += vocal_prob_at(a, start_a_sec + u * dur_a_sec)
             * vocal_prob_at(b, start_b_sec + u * dur_b_sec);
     }
-    sum / STEPS as f64
+    sum / steps as f64
 }
 
 /// Estimate vocal clash energy `mean_t(v_a(t) * v_b(t))` over a shared-duration overlap window.
@@ -960,20 +965,6 @@ pub fn vocal_clash_score(
     dur_sec: f64,
 ) -> f64 {
     vocal_clash_score_pair(va_a, va_b, start_a_sec, start_b_sec, dur_sec, dur_sec)
-}
-
-/// Mean solo vocal activity probability over `[start_sec, start_sec + dur_sec]`.
-fn vocal_mean_density(va: Option<&VocalActivity>, start_sec: f64, dur_sec: f64) -> f64 {
-    let Some(v) = va else {
-        return 0.0;
-    };
-    const STEPS: usize = 16;
-    let mut sum = 0.0;
-    for i in 0..STEPS {
-        let u = (i as f64 + 0.5) / STEPS as f64;
-        sum += vocal_prob_at(v, start_sec + u * dur_sec);
-    }
-    sum / STEPS as f64
 }
 
 /// Measure the actual beat-grid span of `total_beats` beats starting near `start_sec`,
@@ -1121,9 +1112,13 @@ fn collect_in_cues(meta: &TrackMixMetadata, dur_b_sec: f64) -> Vec<(f64, f64)> {
         }
 
         // Restrict secondary `fade_in_cuepoints` to the intro region so Auto DJ does not
-        // skip halfway into Track B just to dodge vocals in the intro.
+        // skip deep into Track B's first verse just to dodge intro vocals.
         let max_in_sec = if dur_b_sec > 0.0 {
-            let mut ceil = (dur_b_sec * 0.30).min(60.0);
+            let mut ceil = if dur_b_sec < 240.0 {
+                (dur_b_sec * 0.25).min(30.0)
+            } else {
+                (dur_b_sec * 0.30).min(45.0)
+            };
             if let Some(best_sec) = best_in_sec {
                 if best_sec > ceil {
                     ceil = (best_sec + 16.0).min(dur_b_sec * 0.45);
@@ -1131,9 +1126,9 @@ fn collect_in_cues(meta: &TrackMixMetadata, dur_b_sec: f64) -> Vec<(f64, f64)> {
             }
             ceil
         } else if let Some(best_sec) = best_in_sec {
-            (best_sec + 16.0).clamp(45.0, 75.0)
+            (best_sec + 16.0).clamp(30.0, 45.0)
         } else {
-            60.0
+            30.0
         };
 
         for c in &cues.fade_in_cuepoints {
@@ -1155,7 +1150,7 @@ fn collect_in_cues(meta: &TrackMixMetadata, dur_b_sec: f64) -> Vec<(f64, f64)> {
 fn cue_bonus(c: &Cuepoint, is_best: bool) -> f64 {
     let mut s = c.confidence.clamp(0.0, 1.0) * 0.35;
     if is_best {
-        s += 0.35;
+        s += 0.15;
     }
     if c.origin.enum_value_or_default() == Origin::HUMAN {
         s += 0.10;
@@ -1184,11 +1179,30 @@ pub fn synthesize_auto_transition(
     let bpm_b = effective_bpm(meta_b);
     let max_ratio = config.max_bpm_ratio.max(1.0);
 
+    // Require valid beat grids on both tracks with matching time signature (`beats_per_bar`)
+    // before attempting beatmatching, so gridless/unparsed tracks fall back safely to crossfade.
+    let grids_compatible = match (meta_a.beats.as_ref(), meta_b.beats.as_ref()) {
+        (Some(ga), Some(gb)) if ga.beats.len() >= 2 && gb.beats.len() >= 2 => {
+            let bpb_a = if ga.beats_per_bar == 3 || ga.beats_per_bar == 4 {
+                ga.beats_per_bar
+            } else {
+                4
+            };
+            let bpb_b = if gb.beats_per_bar == 3 || gb.beats_per_bar == 4 {
+                gb.beats_per_bar
+            } else {
+                4
+            };
+            bpb_a == bpb_b
+        }
+        _ => false,
+    };
+
     // Check both global BPM compatibility and local cuepoint tempo compatibility so tracks with
     // section tempo shifts (e.g. half-time 87/174 BPM DnB with an averaged global BPM) do not
     // falsely beatmatch outside the stretch budget.
-    let beatmatch_bpm = match (bpm_a, bpm_b) {
-        (Some(ba), Some(bb)) => {
+    let beatmatch_bpm = match (grids_compatible, bpm_a, bpm_b) {
+        (true, Some(ba), Some(bb)) => {
             let folded_b = fold_bpm_octave(ba, bb);
             let global_ratio = (folded_b / ba).max(ba / folded_b);
             let local_a = meta_a
@@ -1255,7 +1269,16 @@ pub fn synthesize_auto_transition(
             &[2, 4, 8, 16]
         };
 
-        let mut best: Option<(f64, f64, f64, f64, u32)> = None;
+        struct BestCandidate {
+            score: f64,
+            start_a: f64,
+            start_b: f64,
+            dur_sec: f64,
+            bars: u32,
+            dur_a_native: f64,
+            dur_b_native: f64,
+        }
+        let mut best: Option<BestCandidate> = None;
         for &(raw_mid_a, score_a) in &out_cues {
             let mid_a = if dur_a_sec > 0.0 {
                 raw_mid_a.min(dur_a_sec)
@@ -1328,22 +1351,10 @@ pub fn synthesize_auto_transition(
                         dur_a_native,
                         dur_b_native,
                     );
-                    let solo_vocal = 0.5
-                        * (vocal_mean_density(
-                            meta_a.vocal_activity.as_ref(),
-                            start_a,
-                            dur_a_native,
-                        ) + vocal_mean_density(
-                            meta_b.vocal_activity.as_ref(),
-                            start_b,
-                            dur_b_native,
-                        ));
 
-                    // Prefer longer blends when instrumental & unclamped; scale vocal clash and
-                    // solo vocal penalties with overlap length so vocal-heavy tracks tighten to 2/4 bars.
-                    // Reserve 16-bar preference for extended mixes with long intros/outros so standard
-                    // 3-minute tracks default to 8 bars when vocal metadata is absent.
-                    let len_scale = f64::from(bars).log2() * 0.5;
+                    // Prefer musical 4/8/16-bar blends when vocal clash is low (vocal-over-instrumental
+                    // is a classic DJ blend, so solo vocal carries no penalty). Penalize skipping past
+                    // 16 s of Track B's intro so radio edits never jump mid-verse.
                     let extended_tracks = dur_a_sec >= 240.0 && dur_b_sec >= 240.0;
                     let bar_pref = match bars {
                         2 => 0.0,
@@ -1372,27 +1383,70 @@ pub fn synthesize_auto_transition(
                     } else {
                         0.0
                     };
+                    let intro_skip_penalty = 0.02 * (start_b - 16.0).max(0.0);
+                    // Penalize extending genuine dual-vocal overlap past 2 bars without discounting
+                    // 2-bar clash, while leaving vocal-over-instrumental (`clash == 0`) unpenalized.
+                    let clash_dur_penalty = 0.40 * clash * (f64::from(bars).log2() - 1.0);
                     let total_score = score_a + score_b + bar_pref + harm_bonus + out_pos_bonus
                         - in_pos_penalty
-                        - 2.8 * clash * (1.0 + 0.5 * (len_scale - 1.0))
-                        - 0.55 * solo_vocal * len_scale
+                        - intro_skip_penalty
+                        - 2.8 * clash
+                        - clash_dur_penalty
                         - 1.8 * (clamp_a + clamp_b);
-                    if best.is_none_or(|(bs, _, _, _, _)| total_score > bs) {
-                        best = Some((total_score, start_a, start_b, dur_sec, bars));
+                    if best.as_ref().is_none_or(|b| total_score > b.score) {
+                        best = Some(BestCandidate {
+                            score: total_score,
+                            start_a,
+                            start_b,
+                            dur_sec,
+                            bars,
+                            dur_a_native,
+                            dur_b_native,
+                        });
                     }
                 }
             }
         }
 
-        if let Some((_, start_a, start_b, dur_sec, bars)) = best {
+        if let Some(BestCandidate {
+            start_a,
+            start_b,
+            dur_sec,
+            bars,
+            dur_a_native,
+            dur_b_native,
+            ..
+        }) = best
+        {
+            // Keep compatible keys punchy (`BassSwap` / `EqSwap`) and route harmonically distant
+            // keys through `BassSwapLpFilterIn` (low-pass hides Track B's clashing mids until the
+            // swap instead of holding both clashing keys at 0 dB with `vol5`).
             let preset = match (bars, key_tier) {
-                (2, 0..=1) => BuiltinPreset::SimpleFade,
-                (2, _) => BuiltinPreset::BassSwapLpFilterIn,
                 (8..=16, 0..=1) => BuiltinPreset::EqSwap,
                 (_, 0..=1) => BuiltinPreset::BassSwap,
-                (_, 2) => BuiltinPreset::BassSwapLpFilterIn,
-                (_, _) => BuiltinPreset::BassSwapHpFilterIn,
+                (_, _) => BuiltinPreset::BassSwapLpFilterIn,
             };
+            // Seed `TempoPlan` from the local beat-grid tempo over the actual overlap window so
+            // tracks whose global BPM disagrees with their outro/intro grid don't jump speed.
+            let window_bpm =
+                |grid: Option<&BeatGrid>, start: f64, span: f64, fallback: f64| -> f64 {
+                    let Some(g) = grid else {
+                        return fallback;
+                    };
+                    let Some(raw) = librespot_playback::mix::beat_clock::grid_windowed_bpm_sec(
+                        g,
+                        start,
+                        start + span,
+                    ) else {
+                        return fallback;
+                    };
+                    let folded = fold_bpm_octave(fallback, raw);
+                    let ratio = (folded / fallback).max(fallback / folded);
+                    if ratio <= 1.15 { folded } else { fallback }
+                };
+            let local_bpm_a = window_bpm(meta_a.beats.as_ref(), start_a, dur_a_native, ba);
+            let local_bpm_b = window_bpm(meta_b.beats.as_ref(), start_b, dur_b_native, bb);
+
             let (out_curves, in_curves) = curves_for_builtin_preset_bars(preset, Some(bars));
             return Some(TransitionSpec {
                 start_a_frame: sec_to_frames(start_a),
@@ -1401,8 +1455,8 @@ pub fn synthesize_auto_transition(
                 duration_beats: Some(f64::from(bars) * f64::from(beats_per_bar)),
                 handoff_fraction: preset.handoff_fraction(),
                 tempo: Some(TempoPlan {
-                    bpm_a: ba,
-                    bpm_b: bb,
+                    bpm_a: local_bpm_a,
+                    bpm_b: local_bpm_b,
                     beatmatched: true,
                     max_bpm_ratio: config.max_bpm_ratio,
                     beats_a: meta_a.beats.clone(),
@@ -1483,11 +1537,11 @@ pub fn synthesize_auto_transition(
 struct ResolverCache {
     tracks: HashMap<String, TrackMixMetadata>,
     track_order: VecDeque<String>,
-    /// Cached `MIX_STATE.is_mixed` per playlist URI.
+    /// Cached definitive `MIX_STATE.is_mixed` per playlist URI.
     playlist_mixed: HashMap<String, bool>,
     playlist_order: VecDeque<String>,
-    /// Cached per-playlist user-made recipes (`Some` once `playlist4` has been queried).
-    playlist_recipes: HashMap<String, Option<Vec<Transition>>>,
+    /// Cached per-playlist user-made recipes (present only once `playlist4` succeeded cleanly).
+    playlist_recipes: HashMap<String, Vec<Transition>>,
 }
 
 impl ResolverCache {
@@ -1503,17 +1557,25 @@ impl ResolverCache {
         self.tracks.insert(uri, meta);
     }
 
-    fn insert_playlist(&mut self, uri: String, is_mixed: bool, recipes: Option<Vec<Transition>>) {
-        if !self.playlist_mixed.contains_key(&uri) {
+    fn ensure_playlist_slot(&mut self, uri: &str) {
+        if !self.playlist_mixed.contains_key(uri) && !self.playlist_recipes.contains_key(uri) {
             if self.playlist_order.len() >= MAX_CACHED_CONTEXTS {
                 if let Some(evict) = self.playlist_order.pop_front() {
                     self.playlist_mixed.remove(&evict);
                     self.playlist_recipes.remove(&evict);
                 }
             }
-            self.playlist_order.push_back(uri.clone());
+            self.playlist_order.push_back(uri.to_string());
         }
-        self.playlist_mixed.insert(uri.clone(), is_mixed);
+    }
+
+    fn insert_playlist_mixed(&mut self, uri: String, is_mixed: bool) {
+        self.ensure_playlist_slot(&uri);
+        self.playlist_mixed.insert(uri, is_mixed);
+    }
+
+    fn insert_playlist_recipes(&mut self, uri: String, recipes: Vec<Transition>) {
+        self.ensure_playlist_slot(&uri);
         self.playlist_recipes.insert(uri, recipes);
     }
 
@@ -1522,6 +1584,108 @@ impl ResolverCache {
         self.playlist_recipes.remove(uri);
         self.playlist_order.retain(|u| u != uri);
     }
+}
+
+/// Returns `true` when an extended-metadata entry is a definitive server answer
+/// (HTTP 200/204/404 or unset/0 with no provider error) rather than a transient 429/5xx failure.
+fn is_definitive_extension_entry(entry: &ExtendedMetadataEntry) -> bool {
+    entry.provider_error_status.is_none()
+        && matches!(
+            entry.status_code,
+            None | Some(0) | Some(200) | Some(204) | Some(404)
+        )
+}
+
+/// Core extensions that must receive a definitive response (200/204/404) before caching a track's
+/// analysis metadata, preventing a dropped extension array (e.g. backend 503 with empty items)
+/// from poisoning [`ResolverCache`].
+const REQUIRED_CACHE_TRACK_KINDS: &[ExtensionKind] = &[
+    ExtensionKind::AUDIO_ATTRIBUTES_V2,
+    ExtensionKind::BEATS,
+    ExtensionKind::CUEPOINTS,
+];
+
+/// Classify `MIX_STATE` extended-metadata entries for one playlist URI.
+/// Returns `(is_mixed, definitive)` — callers must only cache `playlist_mixed` when `definitive`
+/// is `true` so transient HTTP/provider errors never poison a mixed playlist as `false`.
+fn classify_playlist_mix_state_entries(
+    playlist_uri: &str,
+    entries: &[ExtendedMetadataEntry],
+) -> (bool, bool) {
+    let mut is_mixed = false;
+    let mut saw_definitive = false;
+    let mut saw_transient_error = false;
+    for entry in entries {
+        if entry.kind != ExtensionKind::MIX_STATE
+            || (!entry.entity_uri.is_empty() && entry.entity_uri != playlist_uri)
+        {
+            continue;
+        }
+        if !is_definitive_extension_entry(entry) {
+            saw_transient_error = true;
+            continue;
+        }
+        saw_definitive = true;
+        if matches!(entry.status_code, None | Some(0) | Some(200)) {
+            if let Some(data) = entry.data.as_deref() {
+                if let Ok(ms) = MixState::parse_from_bytes(data) {
+                    is_mixed |= ms.is_mixed;
+                }
+            }
+        }
+    }
+    (is_mixed, saw_definitive && !saw_transient_error)
+}
+
+/// Parse extended-metadata entries for a batch of requested track URIs and commit only complete,
+/// error-free tracks into `cache`. Returns best-effort parsed metadata for all requested URIs so
+/// the current transition still benefits from any extensions that succeeded.
+fn ingest_track_metadata_entries(
+    cache: &mut ResolverCache,
+    requested_uris: &[&str],
+    entries: &[ExtendedMetadataEntry],
+) -> HashMap<String, TrackMixMetadata> {
+    let mut parsed: HashMap<String, TrackMixMetadata> = HashMap::new();
+    let mut definitive_kinds: HashMap<String, Vec<ExtensionKind>> = HashMap::new();
+    let mut transient_error: HashMap<String, bool> = HashMap::new();
+    for &u in requested_uris {
+        parsed.insert(u.to_string(), TrackMixMetadata::default());
+        definitive_kinds.insert(u.to_string(), Vec::new());
+        transient_error.insert(u.to_string(), false);
+    }
+    for entry in entries {
+        if !parsed.contains_key(&entry.entity_uri) {
+            continue;
+        }
+        if is_definitive_extension_entry(entry) {
+            if let Some(kinds) = definitive_kinds.get_mut(&entry.entity_uri) {
+                if !kinds.contains(&entry.kind) {
+                    kinds.push(entry.kind);
+                }
+            }
+            if matches!(entry.status_code, None | Some(0) | Some(200)) {
+                if let Some(data) = entry.data.as_deref() {
+                    if let Some(meta) = parsed.get_mut(&entry.entity_uri) {
+                        apply_extension_to_track_meta(meta, entry.kind, data);
+                    }
+                }
+            }
+        } else {
+            transient_error.insert(entry.entity_uri.clone(), true);
+        }
+    }
+    for (u, m) in &parsed {
+        let had_error = transient_error.get(u).copied().unwrap_or(false);
+        let has_core_kinds = definitive_kinds.get(u).is_some_and(|kinds| {
+            REQUIRED_CACHE_TRACK_KINDS
+                .iter()
+                .all(|req| kinds.contains(req))
+        });
+        if !had_error && has_core_kinds {
+            cache.insert_track(u.clone(), m.clone());
+        }
+    }
+    parsed
 }
 
 /// Async transition resolver owned by `SpircTask` with bounded metadata caching.
@@ -1692,42 +1856,49 @@ impl TransitionResolver {
             return (active, Vec::new());
         }
 
-        {
+        let cached_mixed = {
             let guard = self.lock_cache();
-            if let Some(&cached_mixed) = guard.playlist_mixed.get(&req.context_uri) {
-                let active =
-                    self.config.mode == MixMode::ForceAuto || explicit_enabled || cached_mixed;
-                let cached_recipes = guard
-                    .playlist_recipes
-                    .get(&req.context_uri)
-                    .and_then(|r| r.as_ref());
-                // Only short-circuit from cache if inactive, OR if playlist4 recipes were already fetched.
+            let cached_mixed = guard.playlist_mixed.get(&req.context_uri).copied();
+            let cached_recipes = guard.playlist_recipes.get(&req.context_uri);
+            if let Some(mixed) = cached_mixed {
+                let active = self.config.mode == MixMode::ForceAuto || explicit_enabled || mixed;
                 if !active {
                     return (false, Vec::new());
                 }
                 if let Some(recipes) = cached_recipes {
                     return (true, recipes.clone());
                 }
+            } else if (self.config.mode == MixMode::ForceAuto || explicit_enabled)
+                && cached_recipes.is_some()
+            {
+                return (true, cached_recipes.cloned().unwrap_or_default());
             }
-        }
+            cached_mixed
+        };
 
-        // Query MIX_STATE on the playlist URI via extended-metadata.
-        let mut is_mixed = explicit_enabled;
-        if let Ok(entries) = session
-            .spclient()
-            .get_extended_metadata_entries([(req.context_uri.as_str(), [ExtensionKind::MIX_STATE])])
-            .await
-        {
-            for entry in entries {
-                if entry.kind == ExtensionKind::MIX_STATE
-                    && entry.provider_error_status.is_none()
-                    && matches!(entry.status_code, None | Some(0) | Some(200))
-                {
-                    if let Some(data) = entry.data.as_deref() {
-                        if let Ok(ms) = MixState::parse_from_bytes(data) {
-                            is_mixed |= ms.is_mixed;
-                        }
-                    }
+        // Query MIX_STATE on the playlist URI via extended-metadata unless already known definitively.
+        let mut is_mixed = explicit_enabled || cached_mixed.unwrap_or(false);
+        let mut mix_state_definitive = explicit_enabled || cached_mixed.is_some();
+        if !mix_state_definitive {
+            match session
+                .spclient()
+                .get_extended_metadata_entries([(
+                    req.context_uri.as_str(),
+                    [ExtensionKind::MIX_STATE],
+                )])
+                .await
+            {
+                Ok(entries) => {
+                    let (remote_mixed, definitive) =
+                        classify_playlist_mix_state_entries(&req.context_uri, &entries);
+                    is_mixed |= remote_mixed;
+                    mix_state_definitive |= definitive;
+                }
+                Err(e) => {
+                    debug!(
+                        "Failed to fetch playlist MIX_STATE for <{}>: {e}",
+                        req.context_uri
+                    );
                 }
             }
         }
@@ -1735,25 +1906,44 @@ impl TransitionResolver {
         // If mixed (or ForceAuto), inspect playlist4 attributes for any user-made transition recipes.
         let fetched_recipes = if is_mixed || self.config.mode == MixMode::ForceAuto {
             let mut recipes = Vec::new();
+            let mut recipes_ok = false;
             if let Ok(pl_uri) = SpotifyUri::from_uri(&req.context_uri) {
                 if let Ok(pl_id) = SpotifyId::try_from(&pl_uri) {
-                    if let Ok(raw) = session.spclient().get_playlist(&pl_id).await {
-                        if let Ok(pl) = SelectedListContent::parse_from_bytes(&raw) {
-                            extract_playlist_recipes(&pl, &mut is_mixed, &mut recipes);
+                    match session.spclient().get_playlist(&pl_id).await {
+                        Ok(raw) => match SelectedListContent::parse_from_bytes(&raw) {
+                            Ok(pl) => {
+                                extract_playlist_recipes(&pl, &mut is_mixed, &mut recipes);
+                                recipes_ok = true;
+                                if is_mixed {
+                                    mix_state_definitive = true;
+                                }
+                            }
+                            Err(e) => {
+                                debug!("Failed to parse playlist4 for <{}>: {e}", req.context_uri);
+                            }
+                        },
+                        Err(e) => {
+                            debug!("Failed to fetch playlist4 for <{}>: {e}", req.context_uri);
                         }
                     }
                 }
             }
-            Some(recipes)
+            recipes_ok.then_some(recipes)
         } else {
             None
         };
 
-        self.lock_cache().insert_playlist(
-            req.context_uri.clone(),
-            is_mixed,
-            fetched_recipes.clone(),
-        );
+        // Cache playlist state only when definitive so transient 429/5xx/network errors never
+        // poison `playlist_mixed = false` or `playlist_recipes = []`.
+        if mix_state_definitive || fetched_recipes.is_some() {
+            let mut guard = self.lock_cache();
+            if mix_state_definitive {
+                guard.insert_playlist_mixed(req.context_uri.clone(), is_mixed);
+            }
+            if let Some(ref recipes) = fetched_recipes {
+                guard.insert_playlist_recipes(req.context_uri.clone(), recipes.clone());
+            }
+        }
 
         let active = self.config.mode == MixMode::ForceAuto || is_mixed;
         (active, fetched_recipes.unwrap_or_default())
@@ -1793,6 +1983,7 @@ impl TransitionResolver {
             requested_uris.push(uri_b);
         }
 
+        let mut fetched_map: HashMap<String, TrackMixMetadata> = HashMap::new();
         if !to_fetch.is_empty() {
             match session
                 .spclient()
@@ -1800,36 +1991,9 @@ impl TransitionResolver {
                 .await
             {
                 Ok(entries) => {
-                    let mut parsed: HashMap<String, TrackMixMetadata> = HashMap::new();
-                    let mut cacheable: HashMap<String, bool> = HashMap::new();
-                    for u in requested_uris {
-                        parsed.insert(u.to_string(), TrackMixMetadata::default());
-                        cacheable.insert(u.to_string(), false);
-                    }
-                    for entry in entries {
-                        let status = entry.status_code;
-                        // Treat HTTP 200/204/404 (or unset/0) without provider error as definitive;
-                        // skip caching on transient 429/5xx per-entry errors so retries can succeed later.
-                        if entry.provider_error_status.is_none()
-                            && matches!(status, None | Some(0) | Some(200) | Some(204) | Some(404))
-                        {
-                            cacheable.insert(entry.entity_uri.clone(), true);
-                        }
-                        if entry.provider_error_status.is_none()
-                            && matches!(status, None | Some(0) | Some(200))
-                        {
-                            if let Some(data) = entry.data.as_deref() {
-                                let meta = parsed.entry(entry.entity_uri.clone()).or_default();
-                                apply_extension_to_track_meta(meta, entry.kind, data);
-                            }
-                        }
-                    }
                     let mut guard = self.lock_cache();
-                    for (u, m) in parsed {
-                        if cacheable.get(&u).copied().unwrap_or(false) {
-                            guard.insert_track(u, m);
-                        }
-                    }
+                    fetched_map =
+                        ingest_track_metadata_entries(&mut guard, &requested_uris, &entries);
                 }
                 Err(e) => {
                     debug!("Failed to fetch extended metadata for mix transition: {e}");
@@ -1837,11 +2001,13 @@ impl TransitionResolver {
             }
         }
 
-        let guard = self.lock_cache();
-        (
-            guard.tracks.get(uri_a).cloned().unwrap_or_default(),
-            guard.tracks.get(uri_b).cloned().unwrap_or_default(),
-        )
+        let meta_a = cached_a
+            .or_else(|| fetched_map.get(uri_a).cloned())
+            .unwrap_or_default();
+        let meta_b = cached_b
+            .or_else(|| fetched_map.get(uri_b).cloned())
+            .unwrap_or_default();
+        (meta_a, meta_b)
     }
 }
 
@@ -3043,6 +3209,318 @@ mod tests {
             (tempo.bpm_b - expected_native_b).abs() < 0.01,
             "expected native_b={expected_native_b:.3}, got {:.3}",
             tempo.bpm_b
+        );
+    }
+
+    #[test]
+    fn automix_dense_vocal_integral_eliminates_16pt_aliasing() {
+        // 10 Hz vocal activity windows (100 ms per frame) over a 16 s overlap.
+        // Place narrow 200 ms vocal spikes centered at 0.25 s, 1.25 s, ..., 15.25 s
+        // — strictly between the old 16-point sample centers (0.5, 1.5, ..., 15.5 s).
+        let mut probs = vec![0i32; 200];
+        for sec in 0..16 {
+            probs[sec * 10 + 2] = 100; // [sec + 0.2, sec + 0.3)
+            probs[sec * 10 + 3] = 100; // [sec + 0.3, sec + 0.4)
+        }
+        let va = VocalActivity {
+            source_sample_rate_hz: 10.0,
+            samples_between_windows: 1,
+            first_window_sample_start: 0,
+            vocal_activity_probabilities: probs,
+            ..Default::default()
+        };
+        // Exact overlap integral over [0, 16 s] is 2/10 = 0.20 (old 16-point sampling saw 0.0!).
+        let clash = vocal_clash_score_pair(Some(&va), Some(&va), 0.0, 0.0, 16.0, 16.0);
+        assert!(
+            (clash - 0.20).abs() < 1e-6,
+            "expected exact dense vocal integral 0.20, got {clash:.6}"
+        );
+    }
+
+    #[test]
+    fn automix_guardrails_intro_skip_local_bpm_presets_and_missing_beats() {
+        use crate::playback::mix::curve::eval_curves;
+        use crate::protocol::cuepoints::Cuepoint;
+
+        let cfg = MixConfig::default();
+
+        // 1. Intro-skip guard: Track B (< 240 s) has a vocal intro around best_fade_in (8 s) and a
+        //    totally clean secondary cue at 45 s (high confidence). Auto-Mix must NOT skip > 30 s.
+        let mut probs_a = vec![0i32; 2200];
+        for p in &mut probs_a[1600..2100] {
+            *p = 60;
+        }
+        let mut probs_b = vec![0i32; 2200];
+        for p in &mut probs_b[0..300] {
+            *p = 70;
+        }
+        let make_va = |probs: Vec<i32>| VocalActivity {
+            source_sample_rate_hz: 10.0,
+            samples_between_windows: 1,
+            first_window_sample_start: 0,
+            vocal_activity_probabilities: probs,
+            ..Default::default()
+        };
+
+        let meta_a = TrackMixMetadata {
+            duration_ms: 210_000,
+            bpm: Some(128.0),
+            camelot_key: Some("1A".to_string()),
+            beats: Some(regular_beat_grid(128.0, 210.0)),
+            vocal_activity: Some(make_va(probs_a)),
+            cuepoints: Some(Cuepoints {
+                best_fade_out_cuepoint: MessageField::some(Cuepoint {
+                    position_ms: 196_000,
+                    tempo_bpm: 128.0,
+                    confidence: 0.7,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            mixable: Some(true),
+            beatmatchability: Some(0.95),
+            ..Default::default()
+        };
+        let meta_b = TrackMixMetadata {
+            duration_ms: 200_000,
+            bpm: Some(128.0),
+            camelot_key: Some("6B".to_string()), // Camelot tier 3 clash with 1A!
+            beats: Some(regular_beat_grid(128.0, 200.0)),
+            vocal_activity: Some(make_va(probs_b)),
+            cuepoints: Some(Cuepoints {
+                best_fade_in_cuepoint: MessageField::some(Cuepoint {
+                    position_ms: 8_000,
+                    tempo_bpm: 128.0,
+                    confidence: 0.4,
+                    ..Default::default()
+                }),
+                fade_in_cuepoints: vec![Cuepoint {
+                    position_ms: 45_000, // Deep first-verse cue must be rejected on < 240 s track
+                    tempo_bpm: 128.0,
+                    confidence: 0.99,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            mixable: Some(true),
+            beatmatchability: Some(0.95),
+            ..Default::default()
+        };
+
+        let spec = synthesize_auto_transition(&meta_a, &meta_b, &cfg)
+            .expect("beatmatched transition must synthesize");
+        let start_b_sec = spec.start_b_frame as f64 / f64::from(SAMPLE_RATE);
+        assert!(
+            start_b_sec <= 30.0,
+            "Track B (< 240 s) skipped too deep into verse: start_b_sec={start_b_sec:.2}"
+        );
+        // 2. Camelot tier-3 clash must use BassSwapLpFilterIn (LP filter < 0.5 at u = 0), never HP.
+        let fc_in = spec
+            .in_curves
+            .filter_cutoff
+            .as_ref()
+            .expect("tier-3 clash must apply incoming LP filter sweep");
+        let fc_start = eval_curves(fc_in, 0.0).unwrap();
+        assert!(
+            fc_start < 0.5,
+            "tier-3 clash must low-pass filter Deck B in (< 0.5), got {fc_start:.3}"
+        );
+
+        // 3. Harmonic (tier 0) 2-bar transition must use BassSwap (EQ curves), NOT SimpleFade.
+        let mut meta_b_harm = meta_b.clone();
+        meta_b_harm.camelot_key = Some("1A".to_string());
+        // Heavy vocal overlap on both tracks forces a tight 2-bar blend.
+        meta_b_harm.vocal_activity = Some(make_va(vec![100; 2200]));
+        let mut meta_a_voc = meta_a.clone();
+        meta_a_voc.vocal_activity = Some(make_va(vec![100; 2200]));
+        let spec_2bar = synthesize_auto_transition(&meta_a_voc, &meta_b_harm, &cfg)
+            .expect("harmonic 2-bar transition must synthesize");
+        assert_eq!(spec_2bar.duration_beats, Some(8.0));
+        assert!(
+            spec_2bar.out_curves.eq_low.is_some() && spec_2bar.in_curves.eq_low.is_some(),
+            "harmonic 2-bar blend must use BassSwap EQ curves, not SimpleFade"
+        );
+
+        // 4. Local window BPM seeding overrides discrepant global AudioAttributes.bpm.
+        let mut meta_a_drift = meta_a.clone();
+        meta_a_drift.bpm = Some(124.9); // Global tag disagrees with real 129 BPM beat grid
+        meta_a_drift.beats = Some(regular_beat_grid(129.0, 210.0));
+        let mut meta_b_129 = meta_b_harm.clone();
+        meta_b_129.bpm = Some(129.0);
+        meta_b_129.beats = Some(regular_beat_grid(129.0, 200.0));
+        let spec_local = synthesize_auto_transition(&meta_a_drift, &meta_b_129, &cfg)
+            .expect("local window BPM transition must synthesize");
+        let tempo_local = spec_local.tempo.expect("must be beatmatched");
+        assert!(
+            (tempo_local.bpm_a - 129.0).abs() < 0.25,
+            "TempoPlan.bpm_a must seed from local 129 BPM beat grid, not global 124.9 (got {:.3})",
+            tempo_local.bpm_a
+        );
+
+        // 5. Missing BEATS on either track (or mismatched beats_per_bar) falls back to non-BM fade.
+        let mut meta_b_no_beats = meta_b.clone();
+        meta_b_no_beats.beats = None;
+        let spec_no_beats = synthesize_auto_transition(&meta_a, &meta_b_no_beats, &cfg)
+            .expect("missing BEATS must still synthesize non-BM crossfade");
+        assert!(
+            spec_no_beats.tempo.is_none(),
+            "missing BEATS grid must fall back to non-beatmatched crossfade"
+        );
+
+        let mut meta_b_waltz = meta_b.clone();
+        meta_b_waltz.beats.as_mut().unwrap().beats_per_bar = 3;
+        let spec_waltz = synthesize_auto_transition(&meta_a, &meta_b_waltz, &cfg)
+            .expect("mismatched time signature must fall back to non-BM crossfade");
+        assert!(
+            spec_waltz.tempo.is_none(),
+            "3/4 vs 4/4 time signature must not beatmatch"
+        );
+    }
+
+    #[test]
+    fn resolver_cache_rejects_partial_and_transient_error_responses() {
+        let make_entry = |uri: &str,
+                          kind: ExtensionKind,
+                          status_code: Option<i32>,
+                          provider_error_status: Option<i32>,
+                          data: Option<Vec<u8>>| {
+            ExtendedMetadataEntry {
+                kind,
+                entity_uri: uri.to_string(),
+                status_code,
+                provider_error_status,
+                etag: None,
+                cache_ttl_in_seconds: None,
+                type_url: None,
+                data: data.map(Into::into),
+            }
+        };
+
+        let aa_bytes = AudioAttributes {
+            bpm: 128.0,
+            ..Default::default()
+        }
+        .write_to_bytes()
+        .unwrap();
+
+        // 1. Partial transient error (429 on VOCAL_ACTIVITY) must return best-effort metadata
+        //    for the current call WITHOUT poisoning ResolverCache.
+        let uri_partial = "spotify:track:partial429";
+        let mut cache = ResolverCache::default();
+        let partial_entries = vec![
+            make_entry(
+                uri_partial,
+                ExtensionKind::AUDIO_ATTRIBUTES_V2,
+                Some(200),
+                None,
+                Some(aa_bytes.clone()),
+            ),
+            make_entry(uri_partial, ExtensionKind::BEATS, Some(200), None, None),
+            make_entry(uri_partial, ExtensionKind::CUEPOINTS, Some(200), None, None),
+            make_entry(
+                uri_partial,
+                ExtensionKind::VOCAL_ACTIVITY,
+                Some(429),
+                Some(429),
+                None,
+            ),
+        ];
+        let parsed = ingest_track_metadata_entries(&mut cache, &[uri_partial], &partial_entries);
+        assert_eq!(parsed[uri_partial].bpm, Some(128.0));
+        assert!(
+            !cache.tracks.contains_key(uri_partial),
+            "partial 429 response must not poison ResolverCache"
+        );
+
+        // 2. Dropped core extension array (BEATS omitted entirely due to upstream 503) must not cache.
+        let uri_missing = "spotify:track:droppedbeats";
+        let dropped_entries = vec![
+            make_entry(
+                uri_missing,
+                ExtensionKind::AUDIO_ATTRIBUTES_V2,
+                Some(200),
+                None,
+                Some(aa_bytes.clone()),
+            ),
+            make_entry(uri_missing, ExtensionKind::CUEPOINTS, Some(200), None, None),
+        ];
+        let parsed_drop =
+            ingest_track_metadata_entries(&mut cache, &[uri_missing], &dropped_entries);
+        assert_eq!(parsed_drop[uri_missing].bpm, Some(128.0));
+        assert!(
+            !cache.tracks.contains_key(uri_missing),
+            "response missing core BEATS extension must not poison ResolverCache"
+        );
+
+        // 3. Complete definitive response (200/404 across all core kinds, zero transient errors) caches cleanly.
+        let uri_ok = "spotify:track:completeok";
+        let ok_entries = vec![
+            make_entry(
+                uri_ok,
+                ExtensionKind::AUDIO_ATTRIBUTES_V2,
+                Some(200),
+                None,
+                Some(aa_bytes),
+            ),
+            make_entry(uri_ok, ExtensionKind::BEATS, Some(404), None, None),
+            make_entry(uri_ok, ExtensionKind::CUEPOINTS, Some(204), None, None),
+        ];
+        let _ = ingest_track_metadata_entries(&mut cache, &[uri_ok], &ok_entries);
+        assert_eq!(
+            cache.tracks.get(uri_ok).and_then(|m| m.bpm),
+            Some(128.0),
+            "complete definitive response must be cached"
+        );
+
+        // 4. Playlist MIX_STATE classification: never definitive on empty or transient errors.
+        let pl = "spotify:playlist:testmix";
+        assert_eq!(classify_playlist_mix_state_entries(pl, &[]), (false, false));
+        let err_pl = vec![make_entry(
+            pl,
+            ExtensionKind::MIX_STATE,
+            Some(503),
+            Some(503),
+            None,
+        )];
+        assert_eq!(
+            classify_playlist_mix_state_entries(pl, &err_pl),
+            (false, false)
+        );
+        let not_mixed_pl = vec![make_entry(
+            pl,
+            ExtensionKind::MIX_STATE,
+            Some(200),
+            None,
+            Some(
+                MixState {
+                    is_mixed: false,
+                    ..Default::default()
+                }
+                .write_to_bytes()
+                .unwrap(),
+            ),
+        )];
+        assert_eq!(
+            classify_playlist_mix_state_entries(pl, &not_mixed_pl),
+            (false, true)
+        );
+        let mixed_pl = vec![make_entry(
+            pl,
+            ExtensionKind::MIX_STATE,
+            Some(200),
+            None,
+            Some(
+                MixState {
+                    is_mixed: true,
+                    ..Default::default()
+                }
+                .write_to_bytes()
+                .unwrap(),
+            ),
+        )];
+        assert_eq!(
+            classify_playlist_mix_state_entries(pl, &mixed_pl),
+            (true, true)
         );
     }
 }

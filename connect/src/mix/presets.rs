@@ -1811,7 +1811,13 @@ mod tests {
         );
         assert!(
             (eval_curves(
-                out_ramp.echo.as_ref().unwrap().delay_time_ms.as_ref().unwrap(),
+                out_ramp
+                    .echo
+                    .as_ref()
+                    .unwrap()
+                    .delay_time_ms
+                    .as_ref()
+                    .unwrap(),
                 0.5
             )
             .unwrap()

@@ -245,7 +245,10 @@ mod tests {
         assert_eq!(out.len(), input.len(), "zero samples dropped or added");
         let clipped_count = out.iter().filter(|&&s| s.abs() > 1.0).count();
         let max_abs = out.iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
-        assert_eq!(clipped_count, 0, "expected 0 clipped samples, max={max_abs}");
+        assert_eq!(
+            clipped_count, 0,
+            "expected 0 clipped samples, max={max_abs}"
+        );
         assert!(
             max_abs <= CEILING_LINEAR + 1e-6,
             "exceeded -0.5 dBFS ceiling: max_abs={max_abs:.6} vs {CEILING_LINEAR:.6}"

@@ -701,7 +701,7 @@ fn compare_preset_to_wire(
         }
     });
     let (local_out, local_in, _) =
-        curves_from_proto_preset_with_context(preset, is_bm, duration_bars, bpm_a);
+        curves_from_proto_preset_with_context(preset, is_bm, duration_bars, bpm_a, None);
 
     let compare_lane_bounded = |name: &str,
                                 local: Option<&AutomationCurves>,
@@ -1349,8 +1349,15 @@ async fn run_eval_automix(
             );
             let preset_label = if s.tempo.is_none() {
                 "SimpleFade"
-            } else if s.in_curves.filter_cutoff.is_some() {
-                "BassSwapHpFilterIn"
+            } else if let Some(fc) = s.in_curves.filter_cutoff.as_ref() {
+                let start_fc = librespot::playback::mix::curve::eval_curves(fc, 0.0).unwrap_or(0.5);
+                if start_fc < 0.5 {
+                    "BassSwapLpFilterIn"
+                } else {
+                    "BassSwapHpFilterIn"
+                }
+            } else if s.out_curves.eq_mid.is_some() || s.in_curves.eq_mid.is_some() {
+                "EqSwap"
             } else {
                 "BassSwap"
             };

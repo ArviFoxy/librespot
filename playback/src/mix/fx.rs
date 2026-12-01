@@ -400,9 +400,10 @@ impl DeckEcho {
         let fb_r = lp_r - self.fb_hp_z[1];
 
         // Input conditioning: HPF (150 Hz) + mild LP (8 kHz) ensures Repeat #1 is also bass-clean.
-        let sent = self
-            .in_hpf
-            .process_highpass([sanitize(dry[0]) * self.sm_send, sanitize(dry[1]) * self.sm_send]);
+        let sent = self.in_hpf.process_highpass([
+            sanitize(dry[0]) * self.sm_send,
+            sanitize(dry[1]) * self.sm_send,
+        ]);
         self.in_lp_z[0] = (1.0 - self.in_lp_a) * sent[0] + self.in_lp_a * self.in_lp_z[0];
         self.in_lp_z[1] = (1.0 - self.in_lp_a) * sent[1] + self.in_lp_a * self.in_lp_z[1];
 
@@ -636,9 +637,10 @@ impl DeckReverb {
         self.ctrl_countdown -= 1;
 
         // Input send -> 150 Hz 2nd-order HPF -> 4-stage stereo all-pass diffusion.
-        let sent = self
-            .in_hpf
-            .process_highpass([sanitize(dry[0]) * self.sm_send, sanitize(dry[1]) * self.sm_send]);
+        let sent = self.in_hpf.process_highpass([
+            sanitize(dry[0]) * self.sm_send,
+            sanitize(dry[1]) * self.sm_send,
+        ]);
         let mut xl = sent[0];
         let mut xr = sent[1];
         for stage in &mut self.diff_l {

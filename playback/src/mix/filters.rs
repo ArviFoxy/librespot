@@ -129,7 +129,13 @@ impl LinkwitzRiley3Band {
         let butterworth_q = std::f64::consts::FRAC_1_SQRT_2;
         // 3 ms 1-pole gain smoother eliminates zipper noise on abrupt curves.
         let smooth_coeff = (-1.0 / (0.003 * f64::from(SAMPLE_RATE))).exp();
-        let gains = initial_gains.map(|g| if g.is_finite() { g.clamp(0.0, 4.0) } else { 1.0 });
+        let gains = initial_gains.map(|g| {
+            if g.is_finite() {
+                g.clamp(0.0, 4.0)
+            } else {
+                1.0
+            }
+        });
         Self {
             low_lp1: TptSvf2::new(low_hz, butterworth_q),
             low_lp2: TptSvf2::new(low_hz, butterworth_q),
@@ -464,11 +470,7 @@ impl DeckFilter {
     /// Construct a filter primed directly at `(initial_mode, initial_cutoff_hz, initial_q)`
     /// so incoming decks starting with a low-pass or high-pass sweep never emit a cold-start
     /// dry burst on Beat 1.
-    pub fn new_primed(
-        initial_mode: FilterMode,
-        initial_cutoff_hz: f64,
-        initial_q: f64,
-    ) -> Self {
+    pub fn new_primed(initial_mode: FilterMode, initial_cutoff_hz: f64, initial_q: f64) -> Self {
         let fs = f64::from(SAMPLE_RATE);
         let fc = if initial_cutoff_hz.is_finite() {
             initial_cutoff_hz.clamp(15.0, 0.45 * fs)
@@ -861,7 +863,10 @@ mod tests {
             let db = steady_state_gain_db(hz, |x| eq.process_linear_gains(x, [1.0, 0.4, 0.4]));
             eq1_dbs.push((hz, db));
         }
-        let min_db = eq1_dbs.iter().map(|&(_, d)| d).fold(f64::INFINITY, f64::min);
+        let min_db = eq1_dbs
+            .iter()
+            .map(|&(_, d)| d)
+            .fold(f64::INFINITY, f64::min);
         let max_db = eq1_dbs
             .iter()
             .map(|&(_, d)| d)

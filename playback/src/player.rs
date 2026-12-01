@@ -3166,7 +3166,10 @@ impl PlayerInternal {
                 if active.is_committed()
                     && sched.outgoing_track_id == active.incoming_meta().track_id =>
             {
-                (active.reported_position_ms(), active.incoming_meta().duration_ms)
+                (
+                    active.reported_position_ms(),
+                    active.incoming_meta().duration_ms,
+                )
             }
             _ => return,
         };

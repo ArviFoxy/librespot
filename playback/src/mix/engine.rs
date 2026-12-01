@@ -227,7 +227,10 @@ impl DeckChain {
         if !self.native_eof || !self.is_looping_active() {
             return;
         }
-        let target_buf = self.stretcher.recommended_input_frames().max(CONTROL_BLOCK_FRAMES);
+        let target_buf = self
+            .stretcher
+            .recommended_input_frames()
+            .max(CONTROL_BLOCK_FRAMES);
         let roll_ms = self
             .curves
             .roll_time_ms
@@ -1703,8 +1706,8 @@ impl TransitionProcessor {
             } else {
                 1.0
             };
-            self.overlap_trim =
-                self.overlap_trim_coeff * self.overlap_trim + (1.0 - self.overlap_trim_coeff) * target_trim;
+            self.overlap_trim = self.overlap_trim_coeff * self.overlap_trim
+                + (1.0 - self.overlap_trim_coeff) * target_trim;
 
             let mut sum_l = (a[0] + b[0]) * self.overlap_trim;
             let mut sum_r = (a[1] + b[1]) * self.overlap_trim;
@@ -2773,8 +2776,14 @@ mod tests {
             spec.in_curves.filter_cutoff = Some(AutomationCurves {
                 curves: vec![AutomationCurve::linear(
                     vec![
-                        CurvePoint { x: 0.0, y: cutoff_val },
-                        CurvePoint { x: 1.0, y: cutoff_val },
+                        CurvePoint {
+                            x: 0.0,
+                            y: cutoff_val,
+                        },
+                        CurvePoint {
+                            x: 1.0,
+                            y: cutoff_val,
+                        },
                     ],
                     0.0,
                     1.0,
@@ -2936,8 +2945,8 @@ mod tests {
             / win as f64)
             .sqrt();
         let out_exit_start = out.len() - win;
-        let out_exit_rms = (out[out_exit_start..].iter().map(|x| x * x).sum::<f64>() / win as f64)
-            .sqrt();
+        let out_exit_rms =
+            (out[out_exit_start..].iter().map(|x| x * x).sum::<f64>() / win as f64).sqrt();
         let exit_diff_db = ratio_to_db(out_exit_rms / raw_exit_rms);
         assert!(
             exit_diff_db.abs() < 1.5,
@@ -3220,7 +3229,10 @@ mod tests {
                         0.93,
                     ),
                     AutomationCurve::linear(
-                        vec![CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 1.0, y: 0.55 }],
+                        vec![
+                            CurvePoint { x: 0.0, y: 0.0 },
+                            CurvePoint { x: 1.0, y: 0.55 },
+                        ],
                         0.93,
                         1.0,
                     ),

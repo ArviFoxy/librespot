@@ -137,18 +137,17 @@ impl BeatClock {
 
         let effective_b = if can_beatmatch { folded_b } else { bpm_a };
 
-        let (total_beats, ramp_start_u, ramp_end_u) = if let Some(b) =
-            duration_beats.filter(|&b| b > 0.0)
-        {
-            let (u0, u1) = Self::ramp_bounds(can_beatmatch, bpm_a, effective_b, b);
-            (b, u0, u1)
-        } else {
-            let dur_sec = (duration_frames as f64 / fs).max(1e-6);
-            let approx_beats = dur_sec * (0.5 * (bpm_a + effective_b)) / 60.0;
-            let (u0, u1) = Self::ramp_bounds(can_beatmatch, bpm_a, effective_b, approx_beats);
-            let spb = Self::sec_per_beat(bpm_a, effective_b, u0, u1);
-            (dur_sec / spb, u0, u1)
-        };
+        let (total_beats, ramp_start_u, ramp_end_u) =
+            if let Some(b) = duration_beats.filter(|&b| b > 0.0) {
+                let (u0, u1) = Self::ramp_bounds(can_beatmatch, bpm_a, effective_b, b);
+                (b, u0, u1)
+            } else {
+                let dur_sec = (duration_frames as f64 / fs).max(1e-6);
+                let approx_beats = dur_sec * (0.5 * (bpm_a + effective_b)) / 60.0;
+                let (u0, u1) = Self::ramp_bounds(can_beatmatch, bpm_a, effective_b, approx_beats);
+                let spb = Self::sec_per_beat(bpm_a, effective_b, u0, u1);
+                (dur_sec / spb, u0, u1)
+            };
         let total_beats = total_beats.max(1e-6);
 
         let start_a_beat_idx = plan
