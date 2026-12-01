@@ -22,10 +22,11 @@ pub fn fold_bpm_octave(bpm_a: f64, bpm_b: f64) -> f64 {
 
 /// Shared beat-coordinate clock spanning `b in [0, total_beats]`.
 ///
-/// Advances both decks along the same instantaneous tempo trajectory `bpm(b)`
-/// ramping smoothly from `bpm_a` at `b = 0` to `effective_bpm_b` at `b = total_beats`,
-/// so deck A starts at unity speed (`r_a(0) = 1.0`) and deck B exits at unity speed
-/// (`r_b(B) = 1.0`) with zero cumulative phase drift between kicks.
+/// Advances both decks along a DJ-style 3-segment analytical tempo trajectory `bpm(b)`:
+/// 1. Holds `bpm_a` (`r_a = 1.0`) while outgoing Deck A owns the groove.
+/// 2. Glides smoothly from `bpm_a` to `bpm_b_effective` across the midpoint swap.
+/// 3. Settles at `bpm_b_effective` (`r_b = 1.0`) before the exit splice so Deck B's
+///    natural groove is rock-solid prior to handoff.
 #[derive(Debug, Clone)]
 pub struct BeatClock {
     pub bpm_a: f64,
@@ -42,11 +43,22 @@ pub struct BeatClock {
     /// Octave factor mapping `beat_pos` (Track A's nominal octave) into each grid's native beat spacing (`0.5`, `1.0`, or `2.0`).
     grid_scale_a: f64,
     grid_scale_b: f64,
+    /// Normalized progress `[ramp_start_u, ramp_end_u]` over which the tempo glides from
+    /// `bpm_a` to `bpm_b_effective`.
+    ramp_start_u: f64,
+    ramp_end_u: f64,
+    /// Upper clamp bound on per-deck playback ratio derived from `TempoPlan::max_bpm_ratio`.
+    ratio_clamp_max: f64,
 }
 
 impl BeatClock {
-    fn compute_grid_scale(reference_bpm: f64, grid: &BeatGrid, start_idx: f64) -> f64 {
-        let Some(raw_bpm) = local_grid_bpm(grid, start_idx) else {
+    fn compute_grid_scale(
+        reference_bpm: f64,
+        grid: &BeatGrid,
+        start_idx: f64,
+        span_beats: f64,
+    ) -> f64 {
+        let Some(raw_bpm) = grid_median_bpm_span(grid, start_idx, span_beats.max(8.0)) else {
             return 1.0;
         };
         let ratio = raw_bpm / reference_bpm;
@@ -57,6 +69,31 @@ impl BeatClock {
         } else {
             1.0
         }
+    }
+
+    fn ramp_bounds(can_beatmatch: bool, bpm_a: f64, bpm_b: f64, total_beats: f64) -> (f64, f64) {
+        if !can_beatmatch || (bpm_b - bpm_a).abs() < 1e-6 {
+            (0.0, 1.0)
+        } else if total_beats >= 14.0 {
+            // 4/8/16-bar DJ blend: hold Deck A at bit-exact 1.0x while it leads, glide
+            // smoothly across the swap, and settle Deck B at native 1.0x for the final 10%.
+            (0.35, 0.90)
+        } else {
+            // Short 2-bar blend: keep ramp rate gentle while still entering and exiting at 1.0x.
+            (0.05, 0.95)
+        }
+    }
+
+    fn sec_per_beat(bpm_a: f64, bpm_b: f64, ramp_start_u: f64, ramp_end_u: f64) -> f64 {
+        let s1 = ramp_start_u * (60.0 / bpm_a);
+        let ramp_u = (ramp_end_u - ramp_start_u).max(0.0);
+        let s2 = if (bpm_b - bpm_a).abs() < 1e-6 {
+            ramp_u * (60.0 / bpm_a)
+        } else {
+            ramp_u * 60.0 * (bpm_b / bpm_a).ln() / (bpm_b - bpm_a)
+        };
+        let s3 = (1.0 - ramp_end_u) * (60.0 / bpm_b);
+        s1 + s2 + s3
     }
 
     pub fn new(
@@ -86,47 +123,62 @@ impl BeatClock {
                 start_b_beat_idx: start_b_sec,
                 grid_scale_a: 1.0,
                 grid_scale_b: 1.0,
+                ramp_start_u: 0.0,
+                ramp_end_u: 1.0,
+                ratio_clamp_max: 1.25,
             };
         };
 
         let bpm_a = if plan.bpm_a > 20.0 { plan.bpm_a } else { 120.0 };
         let folded_b = fold_bpm_octave(bpm_a, if plan.bpm_b > 20.0 { plan.bpm_b } else { bpm_a });
+        let max_bpm_ratio = plan.max_bpm_ratio.max(1.0);
         let ratio = (folded_b / bpm_a).max(bpm_a / folded_b);
-        let can_beatmatch = plan.beatmatched && ratio <= plan.max_bpm_ratio.max(1.0);
+        let can_beatmatch = plan.beatmatched && ratio <= max_bpm_ratio;
 
         let effective_b = if can_beatmatch { folded_b } else { bpm_a };
 
-        let total_beats = duration_beats.filter(|&b| b > 0.0).unwrap_or_else(|| {
+        let (total_beats, ramp_start_u, ramp_end_u) = if let Some(b) =
+            duration_beats.filter(|&b| b > 0.0)
+        {
+            let (u0, u1) = Self::ramp_bounds(can_beatmatch, bpm_a, effective_b, b);
+            (b, u0, u1)
+        } else {
             let dur_sec = (duration_frames as f64 / fs).max(1e-6);
-            let avg_bpm = 0.5 * (bpm_a + effective_b);
-            dur_sec * avg_bpm / 60.0
-        });
+            let approx_beats = dur_sec * (0.5 * (bpm_a + effective_b)) / 60.0;
+            let (u0, u1) = Self::ramp_bounds(can_beatmatch, bpm_a, effective_b, approx_beats);
+            let spb = Self::sec_per_beat(bpm_a, effective_b, u0, u1);
+            (dur_sec / spb, u0, u1)
+        };
+        let total_beats = total_beats.max(1e-6);
 
         let start_a_beat_idx = plan
             .beats_a
             .as_ref()
-            .and_then(|g| time_to_beat_index(g, start_a_sec))
+            .and_then(|g| grid_time_to_beat_index(g, start_a_sec))
             .unwrap_or(0.0);
         let start_b_beat_idx = plan
             .beats_b
             .as_ref()
-            .and_then(|g| time_to_beat_index(g, start_b_sec))
+            .and_then(|g| grid_time_to_beat_index(g, start_b_sec))
             .unwrap_or(0.0);
         let grid_scale_a = plan
             .beats_a
             .as_ref()
-            .map(|g| Self::compute_grid_scale(bpm_a, g, start_a_beat_idx))
+            .map(|g| Self::compute_grid_scale(bpm_a, g, start_a_beat_idx, total_beats))
             .unwrap_or(1.0);
         let grid_scale_b = plan
             .beats_b
             .as_ref()
-            .map(|g| Self::compute_grid_scale(bpm_a, g, start_b_beat_idx))
+            .map(|g| Self::compute_grid_scale(bpm_a, g, start_b_beat_idx, total_beats))
             .unwrap_or(1.0);
+        // Allow ~5% headroom above `max_bpm_ratio` for subtle live-drummer deviations while
+        // preventing corrupt grids from ever producing extreme pitch excursions.
+        let ratio_clamp_max = (max_bpm_ratio * 1.05).clamp(1.15, 1.5);
 
         Self {
             bpm_a,
             bpm_b_effective: effective_b,
-            total_beats: total_beats.max(1e-6),
+            total_beats,
             beat_pos: 0.0,
             beatmatched: can_beatmatch,
             start_a_sec,
@@ -137,6 +189,9 @@ impl BeatClock {
             start_b_beat_idx,
             grid_scale_a,
             grid_scale_b,
+            ramp_start_u,
+            ramp_end_u,
+            ratio_clamp_max,
         }
     }
 
@@ -155,7 +210,15 @@ impl BeatClock {
     #[inline]
     pub fn target_bpm(&self, u: f64) -> f64 {
         let u = u.clamp(0.0, 1.0);
-        self.bpm_a + u * (self.bpm_b_effective - self.bpm_a)
+        if u <= self.ramp_start_u {
+            self.bpm_a
+        } else if u >= self.ramp_end_u {
+            self.bpm_b_effective
+        } else {
+            let span = (self.ramp_end_u - self.ramp_start_u).max(1e-9);
+            let s = (u - self.ramp_start_u) / span;
+            self.bpm_a + s * (self.bpm_b_effective - self.bpm_a)
+        }
     }
 
     /// Instantaneous local tempo (BPM) of track A at current beat offset `beat_pos`,
@@ -163,7 +226,7 @@ impl BeatClock {
     pub fn local_bpm_a(&self) -> f64 {
         if let Some(ref grid) = self.beats_a {
             let idx = self.start_a_beat_idx + self.beat_pos * self.grid_scale_a;
-            if let Some(bpm) = local_grid_bpm(grid, idx) {
+            if let Some(bpm) = grid_windowed_bpm(grid, idx, 6) {
                 return fold_bpm_octave(self.bpm_a, bpm);
             }
         }
@@ -175,7 +238,7 @@ impl BeatClock {
     pub fn local_bpm_b(&self) -> f64 {
         if let Some(ref grid) = self.beats_b {
             let idx = self.start_b_beat_idx + self.beat_pos * self.grid_scale_b;
-            if let Some(bpm) = local_grid_bpm(grid, idx) {
+            if let Some(bpm) = grid_windowed_bpm(grid, idx, 6) {
                 return fold_bpm_octave(self.bpm_a, bpm);
             }
         }
@@ -191,8 +254,10 @@ impl BeatClock {
             return (1.0, 1.0);
         }
         let target = self.target_bpm(self.progress());
-        let r_a = (target / self.local_bpm_a()).clamp(0.5, 2.0);
-        let r_b = (target / self.local_bpm_b()).clamp(0.5, 2.0);
+        let lo = 1.0 / self.ratio_clamp_max;
+        let hi = self.ratio_clamp_max;
+        let r_a = (target / self.local_bpm_a()).clamp(lo, hi);
+        let r_b = (target / self.local_bpm_b()).clamp(lo, hi);
         (r_a, r_b)
     }
 
@@ -203,28 +268,74 @@ impl BeatClock {
             .beats_a
             .as_ref()
             .and_then(|g| {
-                beat_index_to_time(g, self.start_a_beat_idx + self.beat_pos * self.grid_scale_a)
+                grid_beat_index_to_time_smoothed(
+                    g,
+                    self.start_a_beat_idx + self.beat_pos * self.grid_scale_a,
+                )
             })
             .unwrap_or_else(|| self.start_a_sec + self.beat_pos * 60.0 / self.bpm_a);
         let t_b = self
             .beats_b
             .as_ref()
             .and_then(|g| {
-                beat_index_to_time(g, self.start_b_beat_idx + self.beat_pos * self.grid_scale_b)
+                grid_beat_index_to_time_smoothed(
+                    g,
+                    self.start_b_beat_idx + self.beat_pos * self.grid_scale_b,
+                )
             })
             .unwrap_or_else(|| self.start_b_sec + self.beat_pos * 60.0 / self.bpm_b_effective);
         (t_a * fs, t_b * fs)
     }
 
-    /// Advance the shared beat clock by `frames` output samples using midpoint integration.
+    /// Advance the shared beat clock by `frames` output samples using exact analytical
+    /// piecewise integration across the 3-segment tempo trajectory.
     #[inline]
     pub fn advance_frames(&mut self, frames: usize) {
-        let dt_sec = frames as f64 / f64::from(SAMPLE_RATE);
-        let bpm_0 = self.target_bpm(self.progress());
-        let db_half = 0.5 * dt_sec * bpm_0 / 60.0;
-        let u_mid = ((self.beat_pos + db_half) / self.total_beats).clamp(0.0, 1.0);
-        let bpm_mid = self.target_bpm(u_mid);
-        self.beat_pos += dt_sec * bpm_mid / 60.0;
+        let mut rem_sec = frames as f64 / f64::from(SAMPLE_RATE);
+        let b0 = self.ramp_start_u * self.total_beats;
+        let b1 = self.ramp_end_u * self.total_beats;
+        let b_ramp = (b1 - b0).max(0.0);
+        let dbpm = self.bpm_b_effective - self.bpm_a;
+
+        // Segment 1: constant `bpm_a` on `[0, b0)`.
+        if rem_sec > 0.0 && self.beat_pos < b0 {
+            let dt_to_b0 = (b0 - self.beat_pos) * 60.0 / self.bpm_a;
+            if rem_sec <= dt_to_b0 {
+                self.beat_pos += rem_sec * self.bpm_a / 60.0;
+                return;
+            }
+            self.beat_pos = b0;
+            rem_sec -= dt_to_b0;
+        }
+
+        // Segment 2: linear BPM ramp `bpm_a -> bpm_b_effective` on `[b0, b1)`.
+        if rem_sec > 0.0 && self.beat_pos < b1 && b_ramp > 1e-9 {
+            if dbpm.abs() < 1e-6 {
+                let dt_to_b1 = (b1 - self.beat_pos) * 60.0 / self.bpm_a;
+                if rem_sec <= dt_to_b1 {
+                    self.beat_pos += rem_sec * self.bpm_a / 60.0;
+                    return;
+                }
+                self.beat_pos = b1;
+                rem_sec -= dt_to_b1;
+            } else {
+                let k = dbpm / b_ramp;
+                let cur_bpm = self.bpm_a + k * (self.beat_pos - b0);
+                let dt_to_b1 = 60.0 * (self.bpm_b_effective / cur_bpm).ln() / k;
+                if rem_sec <= dt_to_b1 {
+                    let next_bpm = cur_bpm * (k * rem_sec / 60.0).exp();
+                    self.beat_pos = b0 + (next_bpm - self.bpm_a) / k;
+                    return;
+                }
+                self.beat_pos = b1;
+                rem_sec -= dt_to_b1;
+            }
+        }
+
+        // Segment 3: constant `bpm_b_effective` on `[b1, total_beats]`.
+        if rem_sec > 0.0 {
+            self.beat_pos += rem_sec * self.bpm_b_effective / 60.0;
+        }
     }
 
     /// Return `true` if either deck requires non-unity time-stretching across the
@@ -251,7 +362,10 @@ impl BeatClock {
                 .beats_a
                 .as_ref()
                 .and_then(|g| {
-                    beat_index_to_time(g, self.start_a_beat_idx + beat_offset * self.grid_scale_a)
+                    grid_beat_index_to_time_smoothed(
+                        g,
+                        self.start_a_beat_idx + beat_offset * self.grid_scale_a,
+                    )
                 })
                 .map(|t| t - self.start_a_sec)
                 .unwrap_or(expected_dt);
@@ -259,7 +373,10 @@ impl BeatClock {
                 .beats_b
                 .as_ref()
                 .and_then(|g| {
-                    beat_index_to_time(g, self.start_b_beat_idx + beat_offset * self.grid_scale_b)
+                    grid_beat_index_to_time_smoothed(
+                        g,
+                        self.start_b_beat_idx + beat_offset * self.grid_scale_b,
+                    )
                 })
                 .map(|t| t - self.start_b_sec)
                 .unwrap_or(beat_offset * 60.0 / self.bpm_b_effective);
@@ -274,73 +391,249 @@ impl BeatClock {
         false
     }
 
-    /// Analytical wall-clock duration in output frames for a linear BPM ramp over `total_beats`:
-    /// `D = integral_0^B (60 / (bpm_a + (bpm_b - bpm_a) * b / B)) db`.
+    /// Analytical wall-clock duration in output frames for the 3-segment BPM trajectory.
     pub fn expected_output_frames(&self) -> u64 {
         let fs = f64::from(SAMPLE_RATE);
-        let dur_sec = if (self.bpm_b_effective - self.bpm_a).abs() < 1e-6 {
-            self.total_beats * 60.0 / self.bpm_a
-        } else {
-            60.0 * self.total_beats * (self.bpm_b_effective / self.bpm_a).ln()
-                / (self.bpm_b_effective - self.bpm_a)
-        };
+        let dur_sec = self.total_beats
+            * Self::sec_per_beat(
+                self.bpm_a,
+                self.bpm_b_effective,
+                self.ramp_start_u,
+                self.ramp_end_u,
+            );
         (dur_sec * fs).round().max(1.0) as u64
     }
 }
 
-fn time_to_beat_index(grid: &BeatGrid, time_sec: f64) -> Option<f64> {
+/// Compute a robust inter-beat interval (seconds) at the start or end of a [`BeatGrid`]
+/// purely from consecutive beat timestamps. Never reads `BeatMarker::duration_sec`, which
+/// Spotify's `BEATS` extension leaves as `0.0`.
+fn grid_edge_interval_sec(grid: &BeatGrid, at_start: bool) -> Option<f64> {
+    let n = grid.beats.len();
+    if n < 2 {
+        return None;
+    }
+    let range = if at_start {
+        0..(n - 1).min(4)
+    } else {
+        (n - 1).saturating_sub(4)..(n - 1)
+    };
+    let mut intervals: Vec<f64> = range
+        .map(|i| grid.beats[i + 1].time_sec - grid.beats[i].time_sec)
+        .filter(|&dt| dt > 0.1 && dt < 3.0)
+        .collect();
+    if !intervals.is_empty() {
+        intervals.sort_by(f64::total_cmp);
+        return Some(intervals[intervals.len() / 2]);
+    }
+    let fallback = if at_start {
+        grid.beats[1].time_sec - grid.beats[0].time_sec
+    } else {
+        grid.beats[n - 1].time_sec - grid.beats[n - 2].time_sec
+    };
+    (fallback > 1e-4).then_some(fallback)
+}
+
+/// Evaluate a locally smoothed grid node timestamp at integer beat index `k` using a `±4`-beat
+/// ordinary least-squares fit when residuals are small (`<= 15 ms`, eliminating 10 ms grid
+/// quantization jitter while preserving genuine live-drummer swing).
+fn smoothed_grid_node_time(grid: &BeatGrid, k: usize) -> f64 {
+    let n = grid.beats.len();
+    let raw_t = grid.beats[k].time_sec;
+    if n < 5 {
+        return raw_t;
+    }
+    let lo = k.saturating_sub(4);
+    let hi = (k + 4).min(n - 1);
+    let count = hi - lo + 1;
+    if count < 5 {
+        return raw_t;
+    }
+
+    // Check interval uniformity before smoothing so beat breaks or dropped beats aren't smeared.
+    let mut dts: Vec<f64> = (lo..hi)
+        .map(|i| grid.beats[i + 1].time_sec - grid.beats[i].time_sec)
+        .filter(|&dt| dt > 0.1 && dt < 3.0)
+        .collect();
+    if dts.len() != hi - lo {
+        return raw_t;
+    }
+    dts.sort_by(f64::total_cmp);
+    let med = dts[dts.len() / 2];
+    if dts.iter().any(|&dt| dt < 0.75 * med || dt > 1.35 * med) {
+        return raw_t;
+    }
+
+    // Ordinary least squares for `t(i) = intercept + slope * (i - mean_i)`.
+    let mean_i = 0.5 * (lo + hi) as f64;
+    let mut sum_t = 0.0;
+    let mut sum_xx = 0.0;
+    let mut sum_xt = 0.0;
+    for (offset, beat) in grid.beats[lo..=hi].iter().enumerate() {
+        let i = lo + offset;
+        let x = i as f64 - mean_i;
+        let t = beat.time_sec;
+        sum_t += t;
+        sum_xx += x * x;
+        sum_xt += x * t;
+    }
+    if sum_xx <= 1e-12 {
+        return raw_t;
+    }
+    let mean_t = sum_t / count as f64;
+    let slope = sum_xt / sum_xx;
+
+    // Only accept the fitted node if every beat in the window sits within 15 ms of the line.
+    const MAX_LATTICE_RESIDUAL_SEC: f64 = 0.015;
+    for (offset, beat) in grid.beats[lo..=hi].iter().enumerate() {
+        let i = lo + offset;
+        let pred = mean_t + slope * (i as f64 - mean_i);
+        if (beat.time_sec - pred).abs() > MAX_LATTICE_RESIDUAL_SEC {
+            return raw_t;
+        }
+    }
+    mean_t + slope * (k as f64 - mean_i)
+}
+
+/// Convert a track timestamp (seconds) into a fractional beat index on `grid`, extrapolating
+/// cleanly before `beats[0]` or past `beats[last]` using adjacent inter-beat intervals.
+pub fn grid_time_to_beat_index(grid: &BeatGrid, time_sec: f64) -> Option<f64> {
     if grid.beats.len() < 2 {
         return None;
     }
-    let idx = grid.beats.partition_point(|b| b.time_sec < time_sec);
-    if idx == 0 {
-        let b0 = grid.beats[0];
-        let dt = b0.duration_sec.max(1e-4);
-        return Some((time_sec - b0.time_sec) / dt);
+    let last = grid.beats.len() - 1;
+    let t0 = smoothed_grid_node_time(grid, 0);
+    if time_sec <= t0 {
+        let dt = grid_edge_interval_sec(grid, true)?;
+        return Some((time_sec - t0) / dt);
     }
-    if idx >= grid.beats.len() {
-        let last = grid.beats.len() - 1;
-        let bl = grid.beats[last];
-        let dt = bl.duration_sec.max(1e-4);
-        return Some(last as f64 + (time_sec - bl.time_sec) / dt);
+    let t_last = smoothed_grid_node_time(grid, last);
+    if time_sec >= t_last {
+        let dt = grid_edge_interval_sec(grid, false)?;
+        return Some(last as f64 + (time_sec - t_last) / dt);
     }
-    let b0 = grid.beats[idx - 1];
-    let b1 = grid.beats[idx];
-    let span = (b1.time_sec - b0.time_sec).max(1e-6);
-    Some((idx - 1) as f64 + (time_sec - b0.time_sec) / span)
+    let idx = grid
+        .beats
+        .partition_point(|b| b.time_sec < time_sec)
+        .clamp(1, last);
+    // Refine index against smoothed node times if quantization shifted a boundary by <= 5 ms.
+    let mut i0 = idx - 1;
+    while i0 + 1 < last && smoothed_grid_node_time(grid, i0 + 1) <= time_sec {
+        i0 += 1;
+    }
+    while i0 > 0 && smoothed_grid_node_time(grid, i0) > time_sec {
+        i0 -= 1;
+    }
+    let s0 = smoothed_grid_node_time(grid, i0);
+    let s1 = smoothed_grid_node_time(grid, i0 + 1);
+    let span = (s1 - s0).max(1e-6);
+    Some(i0 as f64 + ((time_sec - s0) / span).clamp(0.0, 1.0))
 }
 
-fn beat_index_to_time(grid: &BeatGrid, beat_idx: f64) -> Option<f64> {
+/// Convert a fractional beat index into a track timestamp (seconds) on `grid` using locally
+/// smoothed grid nodes (eliminating 10 ms quantization jitter) and interval-based edge extrapolation.
+pub fn grid_beat_index_to_time_smoothed(grid: &BeatGrid, beat_idx: f64) -> Option<f64> {
     if grid.beats.len() < 2 {
         return None;
     }
     if beat_idx <= 0.0 {
-        let b0 = grid.beats[0];
-        return Some(b0.time_sec + beat_idx * b0.duration_sec.max(1e-4));
+        let dt = grid_edge_interval_sec(grid, true)?;
+        return Some(smoothed_grid_node_time(grid, 0) + beat_idx * dt);
     }
     let last = grid.beats.len() - 1;
     if beat_idx >= last as f64 {
-        let bl = grid.beats[last];
-        return Some(bl.time_sec + (beat_idx - last as f64) * bl.duration_sec.max(1e-4));
+        let dt = grid_edge_interval_sec(grid, false)?;
+        return Some(smoothed_grid_node_time(grid, last) + (beat_idx - last as f64) * dt);
     }
     let i0 = beat_idx.floor() as usize;
     let frac = beat_idx - i0 as f64;
-    let t0 = grid.beats[i0].time_sec;
-    let t1 = grid.beats[i0 + 1].time_sec;
+    let t0 = smoothed_grid_node_time(grid, i0);
+    let t1 = smoothed_grid_node_time(grid, i0 + 1);
     Some(t0 + frac * (t1 - t0))
 }
 
-fn local_grid_bpm(grid: &BeatGrid, beat_idx: f64) -> Option<f64> {
+/// Estimate local BPM around `center_beat_idx` using a `±half_window`-beat OLS slope with
+/// median fallback when the window contains dropped beats or tempo discontinuities.
+pub fn grid_windowed_bpm(grid: &BeatGrid, center_beat_idx: f64, half_window: usize) -> Option<f64> {
+    let n = grid.beats.len();
+    if n < 2 {
+        return None;
+    }
+    let center = (center_beat_idx.round() as isize).clamp(0, (n - 1) as isize) as usize;
+    let hw = half_window.max(1);
+    let mut lo = center.saturating_sub(hw);
+    let mut hi = (center + hw).min(n - 1);
+    // Keep a full window near grid edges when enough beats exist.
+    let target_span = (2 * hw).min(n - 1);
+    if hi - lo < target_span {
+        if lo == 0 {
+            hi = target_span;
+        } else if hi == n - 1 {
+            lo = (n - 1).saturating_sub(target_span);
+        }
+    }
+    grid_bpm_for_index_range(grid, lo, hi)
+}
+
+/// Estimate robust median-checked BPM across `[start_idx, start_idx + span_beats]` on `grid`.
+pub fn grid_median_bpm_span(grid: &BeatGrid, start_idx: f64, span_beats: f64) -> Option<f64> {
+    let n = grid.beats.len();
+    if n < 2 {
+        return None;
+    }
+    let lo = (start_idx.floor() as isize).clamp(0, (n - 2) as isize) as usize;
+    let hi = ((start_idx + span_beats.max(1.0)).ceil() as isize)
+        .clamp((lo + 1) as isize, (n - 1) as isize) as usize;
+    grid_bpm_for_index_range(grid, lo, hi)
+}
+
+/// Estimate robust local BPM over `[start_sec, end_sec]` on `grid` (shared by `TempoPlan` seeding).
+pub fn grid_windowed_bpm_sec(grid: &BeatGrid, start_sec: f64, end_sec: f64) -> Option<f64> {
     if grid.beats.len() < 2 {
         return None;
     }
-    let i0 = (beat_idx.floor() as isize).clamp(0, (grid.beats.len() - 2) as isize) as usize;
-    let dt = grid.beats[i0 + 1].time_sec - grid.beats[i0].time_sec;
-    if dt > 0.1 && dt < 3.0 {
-        Some(60.0 / dt)
-    } else {
-        None
+    let i_start = grid_time_to_beat_index(grid, start_sec)?;
+    let i_end = grid_time_to_beat_index(grid, end_sec.max(start_sec))?;
+    let span = (i_end - i_start).max(8.0);
+    grid_median_bpm_span(grid, i_start, span)
+}
+
+fn grid_bpm_for_index_range(grid: &BeatGrid, lo: usize, hi: usize) -> Option<f64> {
+    if hi <= lo || hi >= grid.beats.len() {
+        return None;
     }
+    let mut dts: Vec<f64> = (lo..hi)
+        .map(|i| grid.beats[i + 1].time_sec - grid.beats[i].time_sec)
+        .filter(|&dt| dt > 0.1 && dt < 3.0)
+        .collect();
+    if dts.is_empty() {
+        return None;
+    }
+    dts.sort_by(f64::total_cmp);
+    let med_dt = dts[dts.len() / 2];
+
+    // If all consecutive intervals in `[lo, hi]` are uniform (no dropped beats or cuts),
+    // compute the OLS slope to average out 10 ms quantization noise.
+    let all_uniform = dts.len() == hi - lo
+        && dts
+            .iter()
+            .all(|&dt| dt >= 0.75 * med_dt && dt <= 1.35 * med_dt);
+    if all_uniform && hi - lo >= 2 {
+        let mean_i = 0.5 * (lo + hi) as f64;
+        let mut sum_xx = 0.0;
+        let mut sum_xt = 0.0;
+        for (offset, beat) in grid.beats[lo..=hi].iter().enumerate() {
+            let x = (lo + offset) as f64 - mean_i;
+            sum_xx += x * x;
+            sum_xt += x * beat.time_sec;
+        }
+        let slope = sum_xt / sum_xx;
+        if slope > 0.1 && slope < 3.0 {
+            return Some(60.0 / slope);
+        }
+    }
+
+    Some(60.0 / med_dt)
 }
 
 #[cfg(test)]
@@ -452,9 +745,10 @@ mod tests {
         // Advance 16 beats (~5.5 s): ratios must stay near 1.0x (never 2.0x!), and expected
         // Track B frame must advance by ~5.45 s (~240k frames), never 2x (~10.9 s).
         clock.beat_pos = 16.0;
+        let target_mid = clock.target_bpm(clock.progress());
         let (ra, rb) = clock.deck_ratios();
-        assert!((ra - 175.0 / 174.0).abs() < 0.01, "ra={ra}");
-        assert!((rb - 175.0 / 176.0).abs() < 0.01, "rb={rb}");
+        assert!((ra - target_mid / 174.0).abs() < 1e-6, "ra={ra}");
+        assert!((rb - target_mid / 176.0).abs() < 1e-6, "rb={rb}");
         let (fa, fb) = clock.expected_source_frames();
         let sec_a = fa / f64::from(SAMPLE_RATE);
         let sec_b = fb / f64::from(SAMPLE_RATE);
@@ -475,6 +769,134 @@ mod tests {
         assert!(
             (sec_a2 - 16.0 * 60.0 / 174.0).abs() < 0.02,
             "half-time beats_a drifted: sec_a2={sec_a2}"
+        );
+    }
+
+    #[test]
+    fn beat_clock_zero_duration_extrapolation_lattice_and_3seg_glide() {
+        let fs = f64::from(SAMPLE_RATE);
+        let dt_b = 60.0 / 128.0;
+
+        // 1. Spotify BEATS grids omit `duration_sec` (all 0.0) and often start after t = 0.
+        // Starting Track B at 0.0 s (96 ms before beats[0]) and running Track A 4 beats past
+        // its last marker must extrapolate cleanly with < 5 ms error over 16 bars.
+        let grid_a = BeatGrid {
+            beats_per_bar: 4,
+            beats: (0..28)
+                .map(|i| super::super::spec::BeatMarker {
+                    time_sec: i as f64 * dt_b,
+                    duration_sec: 0.0,
+                    beat_in_bar: (i as u32 % 4) + 1,
+                    beat_confidence: 1.0,
+                    downbeat_confidence: 1.0,
+                })
+                .collect(),
+        };
+        let grid_b = BeatGrid {
+            beats_per_bar: 4,
+            beats: (0..48)
+                .map(|i| super::super::spec::BeatMarker {
+                    time_sec: 0.096 + i as f64 * dt_b,
+                    duration_sec: 0.0,
+                    beat_in_bar: (i as u32 % 4) + 1,
+                    beat_confidence: 1.0,
+                    downbeat_confidence: 1.0,
+                })
+                .collect(),
+        };
+        let mut plan = TempoPlan::beatmatched(128.0, 128.0);
+        plan.beats_a = Some(grid_a);
+        plan.beats_b = Some(grid_b);
+        let mut clock = BeatClock::new(0, 0, 0, Some(32.0), Some(&plan));
+        for beat in [0.0, 1.0, 16.0, 31.0, 32.0] {
+            clock.beat_pos = beat;
+            let (fa, fb) = clock.expected_source_frames();
+            let expected_sec = beat * dt_b;
+            assert!(
+                (fa / fs - expected_sec).abs() < 0.005,
+                "Deck A tail extrapolation drifted at beat {beat}: got {:.4}s vs {:.4}s",
+                fa / fs,
+                expected_sec
+            );
+            assert!(
+                (fb / fs - expected_sec).abs() < 0.005,
+                "Deck B lead-in extrapolation drifted at beat {beat}: got {:.4}s vs {:.4}s",
+                fb / fs,
+                expected_sec
+            );
+        }
+
+        // 2. 10 ms-quantized lattice grid must produce < 0.5% beat-to-beat ratio step (no warble).
+        let dt_125 = 60.0 / 125.0; // 0.480 s -> alternates 0.48 / 0.47 / 0.49 on 10 ms lattice at 127 BPM
+        let dt_127 = 60.0 / 127.0;
+        let quantized_grid = BeatGrid {
+            beats_per_bar: 4,
+            beats: (0..64)
+                .map(|i| super::super::spec::BeatMarker {
+                    time_sec: (i as f64 * dt_127 * 100.0).round() / 100.0,
+                    duration_sec: 0.0,
+                    beat_in_bar: (i as u32 % 4) + 1,
+                    beat_confidence: 1.0,
+                    downbeat_confidence: 1.0,
+                })
+                .collect(),
+        };
+        let mut q_plan = TempoPlan::beatmatched(127.0, 127.0);
+        q_plan.beats_a = Some(quantized_grid);
+        let mut q_clock = BeatClock::new(0, 0, 0, Some(32.0), Some(&q_plan));
+        let mut prev_r = q_clock.deck_ratios().0;
+        for step in 1..=32 {
+            q_clock.beat_pos = step as f64;
+            let r = q_clock.deck_ratios().0;
+            assert!(
+                (r - prev_r).abs() < 0.005,
+                "10 ms quantized grid caused ratio warble step {:.4} at beat {step}",
+                (r - prev_r).abs()
+            );
+            prev_r = r;
+        }
+
+        // 3. Dropped beat at start index must NOT flip octave scale to 0.5x.
+        let mut dropped_beats: Vec<super::super::spec::BeatMarker> = (0..40)
+            .filter(|&i| i != 1) // Drop beat 1 -> first interval is 2x!
+            .map(|i| super::super::spec::BeatMarker {
+                time_sec: i as f64 * dt_125,
+                duration_sec: 0.0,
+                beat_in_bar: (i as u32 % 4) + 1,
+                beat_confidence: 1.0,
+                downbeat_confidence: 1.0,
+            })
+            .collect();
+        dropped_beats[0].time_sec = 0.0;
+        let mut drop_plan = TempoPlan::beatmatched(125.0, 125.0);
+        drop_plan.beats_b = Some(BeatGrid {
+            beats_per_bar: 4,
+            beats: dropped_beats,
+        });
+        let drop_clock = BeatClock::new(0, 0, 0, Some(16.0), Some(&drop_plan));
+        assert_eq!(drop_clock.grid_scale_b, 1.0);
+
+        // 4. 3-segment DJ tempo glide: holds Deck A at exact 1.0x for u <= 0.35, glides smoothly
+        // across [0.35, 0.90], and settles Deck B at exact 1.0x for u >= 0.90; exact analytical match.
+        let glide_plan = TempoPlan::beatmatched(120.0, 132.0);
+        let mut glide = BeatClock::new(0, 0, 0, Some(32.0), Some(&glide_plan));
+        for &u in &[0.0, 0.15, 0.34] {
+            glide.beat_pos = u * 32.0;
+            assert!((glide.deck_ratios().0 - 1.0).abs() < 1e-9, "u={u}");
+        }
+        glide.beat_pos = 0.625 * 32.0; // midpoint of [0.35, 0.90]
+        assert!((glide.target_bpm(0.625) - 126.0).abs() < 1e-9);
+        for &u in &[0.90, 0.95, 1.0] {
+            glide.beat_pos = u * 32.0;
+            assert!((glide.deck_ratios().1 - 1.0).abs() < 1e-9, "u={u}");
+        }
+        glide.beat_pos = 0.0;
+        let expected = glide.expected_output_frames();
+        glide.advance_frames(expected as usize);
+        assert!(
+            (glide.beat_pos - 32.0).abs() < 1e-4,
+            "3-seg analytical advance error: beat_pos={}",
+            glide.beat_pos
         );
     }
 }

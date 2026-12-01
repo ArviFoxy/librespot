@@ -122,9 +122,14 @@ pub struct LinkwitzRiley3Band {
 
 impl LinkwitzRiley3Band {
     pub fn new(low_hz: f64, high_hz: f64) -> Self {
+        Self::new_primed(low_hz, high_hz, [1.0, 1.0, 1.0])
+    }
+
+    pub fn new_primed(low_hz: f64, high_hz: f64, initial_gains: [f64; 3]) -> Self {
         let butterworth_q = std::f64::consts::FRAC_1_SQRT_2;
         // 3 ms 1-pole gain smoother eliminates zipper noise on abrupt curves.
         let smooth_coeff = (-1.0 / (0.003 * f64::from(SAMPLE_RATE))).exp();
+        let gains = initial_gains.map(|g| if g.is_finite() { g.clamp(0.0, 4.0) } else { 1.0 });
         Self {
             low_lp1: TptSvf2::new(low_hz, butterworth_q),
             low_lp2: TptSvf2::new(low_hz, butterworth_q),
@@ -135,7 +140,7 @@ impl LinkwitzRiley3Band {
             mid_lp2: TptSvf2::new(high_hz, butterworth_q),
             high_hp1: TptSvf2::new(high_hz, butterworth_q),
             high_hp2: TptSvf2::new(high_hz, butterworth_q),
-            gains: [1.0, 1.0, 1.0],
+            gains,
             smooth_coeff,
         }
     }
@@ -302,13 +307,31 @@ pub struct TptShelving3Band {
 
 impl TptShelving3Band {
     pub fn new(low_hz: f64, mid_hz: f64, high_hz: f64) -> Self {
+        Self::new_primed(low_hz, mid_hz, high_hz, [1.0, 1.0, 1.0])
+    }
+
+    pub fn new_primed(
+        low_hz: f64,
+        mid_hz: f64,
+        high_hz: f64,
+        initial_linear_gains: [f64; 3],
+    ) -> Self {
         let q = std::f64::consts::FRAC_1_SQRT_2;
         let smooth_coeff = (-1.0 / (0.003 * f64::from(SAMPLE_RATE))).exp();
+        let gains_db = initial_linear_gains.map(|lin| {
+            if !lin.is_finite() {
+                0.0
+            } else if lin <= 1e-4 {
+                -48.0
+            } else {
+                (20.0 * lin.log10()).clamp(-48.0, 12.0)
+            }
+        });
         Self {
             low: TptShelfBell::new(low_hz, q),
             mid: TptShelfBell::new(mid_hz, q),
             high: TptShelfBell::new(high_hz, q),
-            gains_db: [0.0; 3],
+            gains_db,
             smooth_coeff,
         }
     }
@@ -351,15 +374,24 @@ pub enum DeckEq {
 
 impl DeckEq {
     pub fn new(topology: EqTopology) -> Self {
+        Self::new_primed(topology, [1.0, 1.0, 1.0])
+    }
+
+    pub fn new_primed(topology: EqTopology, initial_linear_gains: [f64; 3]) -> Self {
         match topology {
-            EqTopology::LinkwitzRileyIsolator { low_hz, high_hz } => {
-                Self::Isolator(Box::new(LinkwitzRiley3Band::new(low_hz, high_hz)))
-            }
+            EqTopology::LinkwitzRileyIsolator { low_hz, high_hz } => Self::Isolator(Box::new(
+                LinkwitzRiley3Band::new_primed(low_hz, high_hz, initial_linear_gains),
+            )),
             EqTopology::TptShelving {
                 low_hz,
                 mid_hz,
                 high_hz,
-            } => Self::Shelving(Box::new(TptShelving3Band::new(low_hz, mid_hz, high_hz))),
+            } => Self::Shelving(Box::new(TptShelving3Band::new_primed(
+                low_hz,
+                mid_hz,
+                high_hz,
+                initial_linear_gains,
+            ))),
         }
     }
 
@@ -394,13 +426,35 @@ pub struct DeckFilter {
 
 impl DeckFilter {
     pub fn new() -> Self {
+        Self::new_primed(FilterMode::Bypass, 1000.0, std::f64::consts::FRAC_1_SQRT_2)
+    }
+
+    /// Construct a filter primed directly at `(initial_mode, initial_cutoff_hz, initial_q)`
+    /// so incoming decks starting with a low-pass or high-pass sweep never emit a cold-start
+    /// dry burst on Beat 1.
+    pub fn new_primed(
+        initial_mode: FilterMode,
+        initial_cutoff_hz: f64,
+        initial_q: f64,
+    ) -> Self {
         let fs = f64::from(SAMPLE_RATE);
+        let fc = if initial_cutoff_hz.is_finite() {
+            initial_cutoff_hz.clamp(15.0, 0.45 * fs)
+        } else {
+            1000.0
+        };
+        let q = if initial_q.is_finite() {
+            initial_q.clamp(0.5, 10.0)
+        } else {
+            std::f64::consts::FRAC_1_SQRT_2
+        };
+        let active = initial_mode != FilterMode::Bypass;
         Self {
-            svf: TptSvf2::new(1000.0, std::f64::consts::FRAC_1_SQRT_2),
-            mode: FilterMode::Bypass,
-            log_cutoff: 1000.0_f64.ln(),
-            q: std::f64::consts::FRAC_1_SQRT_2,
-            wet: 0.0,
+            svf: TptSvf2::new(fc, q),
+            mode: initial_mode,
+            log_cutoff: fc.ln(),
+            q,
+            wet: if active { 1.0 } else { 0.0 },
             cutoff_smooth: (-1.0 / (0.005 * fs)).exp(),
             wet_smooth: (-1.0 / (0.010 * fs)).exp(),
         }

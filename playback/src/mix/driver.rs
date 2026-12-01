@@ -27,8 +27,9 @@ pub enum EntryPacketDecision {
     /// Packet straddles `start_a_frame`; play `dry_prefix_samples` dry and feed the suffix
     /// directly into the transition processor as frame 0 of Deck A.
     CrossesEntry { dry_prefix_samples: usize },
-    /// Packet starts slightly after `start_a_frame` within [`ENTRY_GRACE_FRAMES`]; enter immediately.
-    WithinGraceWindow,
+    /// Packet starts slightly after `start_a_frame` within [`ENTRY_GRACE_FRAMES`]; rebase the
+    /// transition spec forward by `late_frames` and enter immediately so decks remain phase-locked.
+    WithinGraceWindow { late_frames: u64 },
     /// Outgoing track already passed `start_a_frame + ENTRY_GRACE_FRAMES`; abandon the transition
     /// so playback falls through cleanly to EOF without off-beat entry.
     PastGraceWindow,
@@ -52,9 +53,42 @@ pub fn split_entry_packet(
             dry_prefix_samples: (dry_frames * CHANNELS).min(samples_len),
         }
     } else if pkt_start_frame <= start_a_frame.saturating_add(ENTRY_GRACE_FRAMES) {
-        EntryPacketDecision::WithinGraceWindow
+        EntryPacketDecision::WithinGraceWindow {
+            late_frames: pkt_start_frame - start_a_frame,
+        }
     } else {
         EntryPacketDecision::PastGraceWindow
+    }
+}
+
+/// Shift a scheduled [`TransitionSpec`] forward by `late_frames` when entering slightly after
+/// `start_a_frame` inside [`ENTRY_GRACE_FRAMES`], advancing `start_b_frame` by the matching beat
+/// offset so Deck A and Deck B stay kick-aligned rather than locking in up to 20 ms of flam.
+pub fn rebase_spec_for_grace_entry(spec: &mut TransitionSpec, late_frames: u64) {
+    if late_frames == 0 {
+        return;
+    }
+    spec.start_a_frame = spec.start_a_frame.saturating_add(late_frames);
+    let mut shifted_b = late_frames;
+    if let Some(ref plan) = spec.tempo {
+        if plan.beatmatched && plan.bpm_a > 20.0 && plan.bpm_b > 20.0 {
+            let folded_b = super::beat_clock::fold_bpm_octave(plan.bpm_a, plan.bpm_b);
+            let ratio = (folded_b / plan.bpm_a).max(plan.bpm_a / folded_b);
+            if ratio <= plan.max_bpm_ratio.max(1.0) {
+                let dt_sec = late_frames as f64 / f64::from(SAMPLE_RATE);
+                let delta_beats = dt_sec * plan.bpm_a / 60.0;
+                shifted_b = (delta_beats * 60.0 / folded_b * f64::from(SAMPLE_RATE))
+                    .round()
+                    .max(0.0) as u64;
+                if let Some(ref mut beats) = spec.duration_beats {
+                    *beats = (*beats - delta_beats).max(0.5);
+                }
+            }
+        }
+    }
+    spec.start_b_frame = spec.start_b_frame.saturating_add(shifted_b);
+    if spec.duration_frames > 0 {
+        spec.duration_frames = spec.duration_frames.saturating_sub(late_frames).max(1);
     }
 }
 
@@ -167,6 +201,16 @@ impl<M> ActiveTransition<M> {
     /// Current incoming Deck B playback position in milliseconds.
     pub fn incoming_position_ms(&self) -> u32 {
         Self::frame_to_ms(self.processor.deck_b_source_frame())
+    }
+
+    /// Current audible source frame index of outgoing Deck A.
+    pub fn deck_a_source_frame(&self) -> f64 {
+        self.processor.deck_a_source_frame()
+    }
+
+    /// Current audible source frame index of incoming Deck B.
+    pub fn deck_b_source_frame(&self) -> f64 {
+        self.processor.deck_b_source_frame()
     }
 
     #[inline]
@@ -489,7 +533,7 @@ mod tests {
         );
         assert_eq!(
             split_entry_packet(pkt_samples, 1500 + 400, 1500),
-            EntryPacketDecision::WithinGraceWindow
+            EntryPacketDecision::WithinGraceWindow { late_frames: 400 }
         );
         // Failure injection: preload arrived too late (> 20 ms past start_a_frame) -> cancel transition.
         assert_eq!(
@@ -775,5 +819,80 @@ mod tests {
             }
         }
         assert!(completed && committed);
+    }
+
+    #[test]
+    fn grace_window_rebase_shifts_both_decks_proportionally() {
+        let mut spec = TransitionSpec {
+            start_a_frame: 44_100,
+            start_b_frame: 8_820,
+            duration_frames: 441_000,
+            duration_beats: Some(16.0),
+            handoff_fraction: 0.5,
+            tempo: Some(TempoPlan::beatmatched(120.0, 132.0)),
+            out_curves: Default::default(),
+            in_curves: Default::default(),
+            eq_topology: Default::default(),
+        };
+        // Enter 15 ms (661 frames) late inside grace window.
+        let late = 661u64;
+        rebase_spec_for_grace_entry(&mut spec, late);
+        assert_eq!(spec.start_a_frame, 44_100 + late);
+        // At 120 vs 132 BPM, 661 frames of Deck A = 661 * (120/132) ≈ 601 frames of Deck B.
+        let expected_shift_b = (late as f64 * (120.0 / 132.0)).round() as u64;
+        assert_eq!(spec.start_b_frame, 8_820 + expected_shift_b);
+        assert_eq!(spec.duration_frames, 441_000 - late);
+        let expected_beats = 16.0 - (late as f64 / f64::from(SAMPLE_RATE)) * 120.0 / 60.0;
+        assert!((spec.duration_beats.unwrap() - expected_beats).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cancel_transition_reports_exact_audible_deck_a_source_frame() {
+        let cfg = test_config();
+        let mut limiter = MasterLimiter::new(&cfg);
+        let dec_a = SyntheticDecoder::sine(220.0, 0.4, SAMPLE_RATE as usize * 10, 1024);
+        let dec_b = SyntheticDecoder::sine(330.0, 0.4, SAMPLE_RATE as usize * 10, 1024);
+        let mut plan = TempoPlan::beatmatched(120.0, 130.0);
+        plan.stretch_mode = crate::mix::TimeStretchMode::PitchPreserving;
+        let spec = TransitionSpec {
+            start_a_frame: 0,
+            start_b_frame: 0,
+            duration_frames: 0,
+            duration_beats: Some(16.0),
+            handoff_fraction: 0.5,
+            tempo: Some(plan),
+            out_curves: Default::default(),
+            in_curves: Default::default(),
+            eq_topology: Default::default(),
+        };
+        let mut active = ActiveTransition::new(
+            TransitionDeck {
+                decoder: Box::new(dec_a),
+                normalisation_factor: 1.0,
+                meta: "a",
+            },
+            TransitionDeck {
+                decoder: Box::new(dec_b),
+                normalisation_factor: 1.0,
+                meta: "b",
+            },
+            spec,
+            &[],
+        );
+
+        let mut rendered_frames = 0usize;
+        for _ in 0..20 {
+            let s = active.step(&cfg, &mut limiter, 1.0, 512);
+            rendered_frames += s.samples.len() / CHANNELS;
+        }
+        assert!(rendered_frames >= 2048);
+        assert!(!active.is_committed());
+        // Audible Deck A cursor must track rendered playback (~1.0x during initial hold), NOT
+        // jump ~68k frames ahead to the stretcher's buffered decoder cursor!
+        let audible_a = active.deck_a_source_frame();
+        assert!(
+            (audible_a - rendered_frames as f64).abs() < 250.0,
+            "audible_a={audible_a:.1} diverged from rendered={rendered_frames}"
+        );
     }
 }

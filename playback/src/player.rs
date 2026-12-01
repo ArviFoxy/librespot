@@ -23,7 +23,8 @@ use std::{
 use crate::decoder::PassthroughDecoder;
 #[cfg(feature = "mix-transitions")]
 use crate::mix::{
-    ActiveTransition, EntryPacketDecision, TransitionDeck, TransitionSpec, split_entry_packet,
+    ActiveTransition, EntryPacketDecision, TransitionDeck, TransitionSpec,
+    rebase_spec_for_grace_entry, split_entry_packet,
 };
 #[cfg(feature = "mix-transitions")]
 use crate::{NUM_CHANNELS, SAMPLE_RATE};
@@ -3057,8 +3058,50 @@ impl PlayerInternal {
                 mem::replace(&mut self.state, PlayerState::Invalid)
             {
                 let was_paused = active.is_paused();
-                let pos_ms = active.reported_position_ms();
-                let (deck, _) = active.into_abort_for_seek();
+                let resume_frame = if active.is_committed() {
+                    active.deck_b_source_frame()
+                } else {
+                    active.deck_a_source_frame()
+                }
+                .round()
+                .max(0.0) as u64;
+                let pos_ms = ((resume_frame * 1000) / u64::from(SAMPLE_RATE)) as u32;
+                let (mut deck, _) = active.into_abort_for_seek();
+                // Pitch-preserving stretchers buffer ~1.5 s ahead of the audible cursor; seek the
+                // resumed decoder back to the exact audible frame and build a ~15 ms cosine fade-in
+                // so cancelling never skips audio or clicks after the abort fade-out.
+                let _ = deck.decoder.seek_exact(resume_frame);
+                let mut fade_in_pcm = VecDeque::new();
+                if !was_paused {
+                    const CANCEL_FADE_IN_FRAMES: usize = 661;
+                    let channels = usize::from(NUM_CHANNELS);
+                    let target_samples = CANCEL_FADE_IN_FRAMES * channels;
+                    let mut raw = Vec::with_capacity(target_samples + 2048);
+                    for _ in 0..8 {
+                        if raw.len() >= target_samples {
+                            break;
+                        }
+                        match deck.decoder.next_packet() {
+                            Ok(Some((_, AudioPacket::Samples(mut samples)))) => {
+                                apply_track_normalisation(
+                                    &mut samples,
+                                    &self.config,
+                                    deck.normalisation_factor,
+                                );
+                                raw.extend_from_slice(&samples);
+                            }
+                            _ => break,
+                        }
+                    }
+                    let fade_frames = (raw.len() / channels).min(CANCEL_FADE_IN_FRAMES);
+                    for i in 0..fade_frames {
+                        let g = ((i + 1) as f64 / fade_frames as f64 * std::f64::consts::FRAC_PI_2)
+                            .sin();
+                        raw[i * channels] *= g;
+                        raw[i * channels + 1] *= g;
+                    }
+                    fade_in_pcm = VecDeque::from(raw);
+                }
                 let meta = deck.meta;
                 let track_id = meta.track_id.clone();
                 let play_request_id = meta.play_request_id;
@@ -3094,7 +3137,7 @@ impl PlayerInternal {
                             .checked_sub(Duration::from_millis(u64::from(pos_ms))),
                         suggested_to_preload_next_track: false,
                         is_explicit: meta.is_explicit,
-                        pending_normalized_pcm: VecDeque::new(),
+                        pending_normalized_pcm: fade_in_pcm,
                     }
                 };
                 self.send_event(PlayerEvent::PositionCorrection {
@@ -3152,6 +3195,12 @@ impl PlayerInternal {
                 duration_ms,
                 ..
             } => (*stream_position_ms, *duration_ms),
+            PlayerState::Transitioning(active)
+                if active.is_committed()
+                    && sched.outgoing_track_id == active.incoming_meta().track_id =>
+            {
+                (active.reported_position_ms(), active.incoming_meta().duration_ms)
+            }
             _ => return,
         };
 
@@ -3274,7 +3323,7 @@ impl PlayerInternal {
         });
         let pkt_start_frame = pkt_end_frame.saturating_sub(pkt_frames);
 
-        let dry_prefix_samples = match split_entry_packet(
+        let (dry_prefix_samples, grace_late_frames) = match split_entry_packet(
             samples.len(),
             pkt_start_frame,
             sched.spec.start_a_frame,
@@ -3290,8 +3339,8 @@ impl PlayerInternal {
                 }
                 return false;
             }
-            EntryPacketDecision::CrossesEntry { dry_prefix_samples } => dry_prefix_samples,
-            EntryPacketDecision::WithinGraceWindow => 0,
+            EntryPacketDecision::CrossesEntry { dry_prefix_samples } => (dry_prefix_samples, 0),
+            EntryPacketDecision::WithinGraceWindow { late_frames } => (0, late_frames),
         };
 
         let preload_ready = matches!(
@@ -3303,7 +3352,10 @@ impl PlayerInternal {
             return false;
         }
 
-        let sched = self.scheduled_transition.take().unwrap();
+        let mut sched = self.scheduled_transition.take().unwrap();
+        if grace_late_frames > 0 {
+            rebase_spec_for_grace_entry(&mut sched.spec, grace_late_frames);
+        }
         let PlayerPreload::Ready {
             track_id: incoming_track_id,
             start_frame,
@@ -3478,6 +3530,7 @@ impl PlayerInternal {
 
         if let Some(incoming_pos_ms) = step.handoff_due_ms {
             self.emit_transition_commit(incoming_pos_ms);
+            self.maybe_preload_scheduled_transition();
         }
 
         if let Some(interval) = self.config.position_update_interval {
@@ -3535,6 +3588,7 @@ impl PlayerInternal {
                 track_id: exit_track_id,
                 position_ms: pos_ms,
             });
+            self.maybe_preload_scheduled_transition();
         }
     }
 

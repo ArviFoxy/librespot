@@ -281,6 +281,42 @@ pub struct TrackTransitionContext<'a> {
     pub meta: &'a TrackMixMetadata,
 }
 
+/// Track's intrinsic unstretched tempo (BPM).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NativeBpm(f64);
+
+/// Matched tempo carried on Spotify's wire `Overlap` (`bpm_a == bpm_b` on beatmatched recipes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MatchedBpm(f64);
+
+/// Playback speed multiplier (`matched_bpm / native_bpm`) carried on Spotify's wire `Overlap`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PlaybackSpeed(f64);
+
+impl PlaybackSpeed {
+    fn from_wire(speed_opt: Option<f32>, item_speed: f64) -> Self {
+        let mut s = 1.0;
+        if let Some(sp) = speed_opt {
+            let sp = f64::from(sp);
+            if sp.is_finite() && (0.5..=2.0).contains(&sp) {
+                s *= sp;
+            }
+        }
+        if item_speed.is_finite() && (0.5..=2.0).contains(&item_speed) {
+            s *= item_speed;
+        }
+        Self(s)
+    }
+}
+
+impl MatchedBpm {
+    /// Recover the track's native BPM by dividing out the wire playback speed multiplier.
+    #[inline]
+    fn to_native(self, speed: PlaybackSpeed) -> NativeBpm {
+        NativeBpm(self.0 / speed.0)
+    }
+}
+
 /// Translate an explicit Spotify [`Transition`] protobuf message (from a user-made
 /// `transition_recipe` or backend payload) into a [`TransitionSpec`].
 ///
@@ -353,43 +389,30 @@ pub fn transition_proto_to_spec(
         .filter(|&bars| bars > 0)
         .map(|bars| bars as u32);
 
-    let scale_bpm = |raw: f64, speed_opt: Option<f32>, item_speed: f64| -> f64 {
-        let mut s = 1.0;
-        if let Some(sp) = speed_opt {
-            let sp = f64::from(sp);
-            if sp.is_finite() && (0.5..=2.0).contains(&sp) {
-                s *= sp;
-            }
-        }
-        if item_speed.is_finite() && (0.5..=2.0).contains(&item_speed) {
-            s *= item_speed;
-        }
-        raw * s
-    };
-
-    let bpm_a = if overlap.bpm_a > 20.0 {
-        Some(scale_bpm(
-            f64::from(overlap.bpm_a),
-            overlap.speed_a,
-            overlap.item_speed_a,
-        ))
+    let bpm_a: Option<NativeBpm> = if overlap.bpm_a > 20.0 {
+        let speed_a = PlaybackSpeed::from_wire(overlap.speed_a, overlap.item_speed_a);
+        Some(MatchedBpm(f64::from(overlap.bpm_a)).to_native(speed_a))
     } else {
-        meta_a.bpm
+        meta_a.bpm.map(NativeBpm)
     };
-    let bpm_b = if overlap.bpm_b > 20.0 {
-        Some(scale_bpm(
-            f64::from(overlap.bpm_b),
-            overlap.speed_b,
-            overlap.item_speed_b,
-        ))
+    let bpm_b: Option<NativeBpm> = if overlap.bpm_b > 20.0 {
+        let speed_b = PlaybackSpeed::from_wire(overlap.speed_b, overlap.item_speed_b);
+        Some(MatchedBpm(f64::from(overlap.bpm_b)).to_native(speed_b))
     } else {
-        meta_b.bpm
+        meta_b.bpm.map(NativeBpm)
     };
 
     let (out_curves, in_curves, handoff_fraction) = proto
         .preset
         .as_ref()
-        .map(|p| curves_from_proto_preset_with_context(p, want_beatmatch, duration_bars, bpm_a))
+        .map(|p| {
+            curves_from_proto_preset_with_context(
+                p,
+                want_beatmatch,
+                duration_bars,
+                bpm_a.map(|b| b.0),
+            )
+        })
         .unwrap_or_else(|| {
             let (o, i) = curves_for_builtin_preset_bars(BuiltinPreset::BassSwap, duration_bars);
             (o, i, BuiltinPreset::BassSwap.handoff_fraction())
@@ -407,7 +430,7 @@ pub fn transition_proto_to_spec(
         .map(|bars| f64::from(bars) * f64::from(beats_per_bar));
 
     let tempo = if want_beatmatch && config.stretch_mode != TimeStretchMode::Off {
-        if let (Some(ba), Some(bb)) = (bpm_a, bpm_b) {
+        if let (Some(NativeBpm(ba)), Some(NativeBpm(bb))) = (bpm_a, bpm_b) {
             Some(TempoPlan {
                 bpm_a: ba,
                 bpm_b: bb,
@@ -2953,6 +2976,60 @@ mod tests {
 
         assert!(
             (eval_curves(deck.roll_time_ms.as_ref().unwrap(), 0.5).unwrap() - 7748.0).abs() < 1e-6
+        );
+    }
+
+    #[test]
+    fn scale_bpm_recovers_native_b_direction_from_matched_wire_bpm() {
+        let cfg = MixConfig::default();
+        let meta = TrackMixMetadata::default();
+        // Real captured wire convention: `bpm_a == bpm_b == matched_bpm`, `speed_b == matched / native_b`.
+        // Here Track B native BPM is ~127.56, played at speed_b = 0.9871 to match 125.918 BPM.
+        let proto = Transition {
+            overlap: MessageField::some(Overlap {
+                track_a_uri: "spotify:track:a".to_string(),
+                track_b_uri: "spotify:track:b".to_string(),
+                start_a_ms: 150_000,
+                start_b_ms: 8_000,
+                duration_ms: 15_248,
+                duration_bars: Some(8),
+                is_beatmatched: true,
+                bpm_a: 125.918,
+                bpm_b: 125.918,
+                speed_a: Some(1.0),
+                speed_b: Some(0.9871),
+                item_speed_a: 1.0,
+                item_speed_b: 1.0,
+                ..Default::default()
+            }),
+            preset: MessageField::some(Preset {
+                id: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let spec = transition_proto_to_spec(
+            &proto,
+            TrackTransitionContext {
+                track_uri: "spotify:track:a",
+                row_uid: "",
+                meta: &meta,
+            },
+            TrackTransitionContext {
+                track_uri: "spotify:track:b",
+                row_uid: "",
+                meta: &meta,
+            },
+            &cfg,
+        )
+        .expect("beatmatched recipe must resolve");
+        let tempo = spec.tempo.expect("must include tempo plan");
+        assert!((tempo.bpm_a - 125.918).abs() < 1e-3);
+        let expected_native_b = 125.918 / 0.9871;
+        assert!(
+            (tempo.bpm_b - expected_native_b).abs() < 0.01,
+            "expected native_b={expected_native_b:.3}, got {:.3}",
+            tempo.bpm_b
         );
     }
 }

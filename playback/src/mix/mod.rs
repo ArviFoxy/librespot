@@ -15,7 +15,8 @@ pub mod spec;
 pub mod stretch;
 
 pub(crate) use driver::{
-    ActiveTransition, ENTRY_GRACE_FRAMES, EntryPacketDecision, TransitionDeck, split_entry_packet,
+    ActiveTransition, ENTRY_GRACE_FRAMES, EntryPacketDecision, TransitionDeck,
+    rebase_spec_for_grace_entry, split_entry_packet,
 };
 pub use engine::TransitionProcessor;
 pub use spec::{
