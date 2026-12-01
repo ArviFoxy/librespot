@@ -48,6 +48,10 @@ struct DeckChain {
     curves: DeckCurves,
     is_incoming: bool,
     scratch: Vec<f64>,
+    roll_scratch: Vec<f64>,
+    native_pushed_frames: u64,
+    expected_native_frames: f64,
+    native_eof: bool,
     /// Buffered rendered stereo frames from `stretcher`, guaranteeing zero sample drop when
     /// Deck A and Deck B return different chunk sizes.
     out_buf: VecDeque<f64>,
@@ -63,6 +67,7 @@ struct DeckChain {
 }
 
 impl DeckChain {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         stretch_mode: TimeStretchMode,
         origin_frame: u64,
@@ -70,15 +75,22 @@ impl DeckChain {
         curves: DeckCurves,
         eq_topology: super::spec::EqTopology,
         is_incoming: bool,
+        native_bpm: f64,
+        expected_native_frames: f64,
     ) -> Self {
         let has_eq = curves.eq_low.is_some() || curves.eq_mid.is_some() || curves.eq_high.is_some();
         let has_filter = curves.filter_cutoff.is_some();
-        let looper = curves
-            .roll_time_ms
-            .as_ref()
-            .and_then(|c| eval_curves(c, 0.0))
-            .filter(|&ms| ms.is_finite() && ms > 0.0)
-            .map(BeatRollLooper::new);
+        let beat_ms = if native_bpm > 20.0 {
+            60_000.0 / native_bpm
+        } else {
+            0.0
+        };
+        // Always construct the pre-stretcher looper whenever a roll curve exists (even when
+        // `roll_time_ms(0.0) == 0.0` for delayed-start roll curves).
+        let looper = curves.roll_time_ms.as_ref().map(|c| {
+            let init_ms = eval_curves(c, 0.0).unwrap_or(0.0);
+            BeatRollLooper::new_with_beat_ms(init_ms, beat_ms)
+        });
         let echo = curves.echo.as_ref().map(|_| DeckEcho::new());
         let reverb = curves.reverb.as_ref().map(|_| DeckReverb::new());
         let has_fx = echo.is_some() || reverb.is_some();
@@ -97,6 +109,10 @@ impl DeckChain {
             curves,
             is_incoming,
             scratch: Vec::with_capacity(CONTROL_BLOCK_FRAMES * CHANNELS),
+            roll_scratch: Vec::with_capacity(CONTROL_BLOCK_FRAMES * CHANNELS),
+            native_pushed_frames: 0,
+            expected_native_frames: expected_native_frames.max(1.0),
+            native_eof: false,
             out_buf: VecDeque::with_capacity(CONTROL_BLOCK_FRAMES * 2 * CHANNELS),
             last_ratio: initial_ratio,
             has_eq,
@@ -157,24 +173,81 @@ impl DeckChain {
     fn is_drained(&self) -> bool {
         self.stretcher.is_finished()
             && self.out_frames() == 0
-            && !self.looper.as_ref().is_some_and(BeatRollLooper::is_looping)
+            && !(self.native_eof && self.is_looping_active())
     }
 
     fn is_looping_active(&self) -> bool {
         self.looper.as_ref().is_some_and(BeatRollLooper::is_looping)
     }
 
-    fn process_roll(&mut self, frame: Option<[f64; 2]>, u: f64) -> [f64; 2] {
-        let Some(looper) = self.looper.as_mut() else {
-            return frame.unwrap_or([0.0, 0.0]);
-        };
+    /// Feed raw native-rate stereo PCM into the deck. When a [`BeatRollLooper`] is configured,
+    /// looping runs **pre-stretcher** in the deck's native frame domain so [`BeatClock`] and
+    /// [`DeckStretcher`] keep every loop wrap phase-locked across tempo ramps by construction.
+    fn push_native_samples(&mut self, samples: &[f64]) {
+        if self.looper.is_none() {
+            self.stretcher.push_samples(samples);
+            self.native_pushed_frames += (samples.len() / CHANNELS) as u64;
+            return;
+        }
+        self.roll_scratch.clear();
+        self.roll_scratch.reserve(samples.len());
+        let roll_curves = self.curves.roll_time_ms.as_ref();
+        let looper = self.looper.as_mut().unwrap();
+        for chunk in samples.chunks_exact(CHANNELS) {
+            let u_push =
+                (self.native_pushed_frames as f64 / self.expected_native_frames).clamp(0.0, 1.0);
+            let roll_ms = roll_curves
+                .and_then(|c| eval_curves(c, u_push))
+                .unwrap_or(0.0);
+            let y = looper.process(Some([chunk[0], chunk[1]]), roll_ms);
+            self.roll_scratch.push(y[0]);
+            self.roll_scratch.push(y[1]);
+            self.native_pushed_frames += 1;
+        }
+        if !self.roll_scratch.is_empty() {
+            self.stretcher.push_samples(&self.roll_scratch);
+        }
+    }
+
+    /// Signal upstream native EOF. If a pre-stretcher looper captured enough audio to sustain,
+    /// keep `stretcher` open so [`Self::pump_eof_looper`] keeps feeding looped native frames.
+    fn notify_native_eof(&mut self) {
+        self.native_eof = true;
+        if let Some(looper) = self.looper.as_mut() {
+            looper.notify_input_eof();
+            if looper.is_looping() {
+                return;
+            }
+        }
+        self.stretcher.set_eof();
+    }
+
+    /// Synthesize looped native frames into `stretcher` after upstream native EOF.
+    fn pump_eof_looper(&mut self, u: f64) {
+        if !self.native_eof || !self.is_looping_active() {
+            return;
+        }
+        let target_buf = self.stretcher.recommended_input_frames().max(CONTROL_BLOCK_FRAMES);
         let roll_ms = self
             .curves
             .roll_time_ms
             .as_ref()
-            .and_then(|c| eval_curves(c, u))
+            .and_then(|c| eval_curves(c, u).or_else(|| eval_curves_at_end(c)))
             .unwrap_or(0.0);
-        looper.process(frame, roll_ms)
+        if roll_ms <= 0.0 {
+            self.stretcher.set_eof();
+            return;
+        }
+        while self.stretcher.buffered_input_frames() < target_buf {
+            self.roll_scratch.clear();
+            let looper = self.looper.as_mut().unwrap();
+            for _ in 0..CONTROL_BLOCK_FRAMES {
+                let y = looper.process(None, roll_ms);
+                self.roll_scratch.push(y[0]);
+                self.roll_scratch.push(y[1]);
+            }
+            self.stretcher.push_samples(&self.roll_scratch);
+        }
     }
 
     fn process_fx(&mut self, dry: [f64; 2], u: f64) -> [f64; 2] {
@@ -658,6 +731,11 @@ impl TransitionProcessor {
             (1.0, 1.0)
         };
 
+        let expected_native_a =
+            (clock.total_beats * 60.0 / clock.bpm_a * f64::from(SAMPLE_RATE)).max(1.0);
+        let expected_native_b =
+            (clock.total_beats * 60.0 / clock.bpm_b_effective * f64::from(SAMPLE_RATE)).max(1.0);
+
         let deck_a = DeckChain::new(
             stretch_mode,
             spec.start_a_frame,
@@ -665,6 +743,8 @@ impl TransitionProcessor {
             spec.out_curves.clone(),
             spec.eq_topology,
             false,
+            clock.bpm_a,
+            expected_native_a,
         );
         let deck_b = DeckChain::new(
             stretch_mode,
@@ -673,6 +753,8 @@ impl TransitionProcessor {
             spec.in_curves.clone(),
             spec.eq_topology,
             true,
+            clock.bpm_b_effective,
+            expected_native_b,
         );
 
         let raw_b_start_frame = spec.start_b_frame;
@@ -752,7 +834,7 @@ impl TransitionProcessor {
             let take = need.min(samples.len());
             self.entry_dry_a.extend_from_slice(&samples[..take]);
         }
-        self.deck_a.stretcher.push_samples(samples);
+        self.deck_a.push_native_samples(samples);
     }
 
     pub fn push_deck_b(&mut self, samples: &[f64]) {
@@ -766,21 +848,22 @@ impl TransitionProcessor {
                     ..
                 }
         ) {
-            self.deck_b.stretcher.push_samples(samples);
+            self.deck_b.push_native_samples(samples);
         }
     }
 
     pub fn set_deck_a_eof(&mut self) {
-        self.deck_a.stretcher.set_eof();
+        self.deck_a.notify_native_eof();
     }
 
     pub fn set_deck_b_eof(&mut self) {
         self.deck_b_eof = true;
-        self.deck_b.stretcher.set_eof();
+        self.deck_b.notify_native_eof();
     }
 
     pub fn needs_deck_a_input(&self) -> bool {
         matches!(self.phase, EnginePhase::ActiveOverlap)
+            && !self.deck_a.native_eof
             && !self.deck_a.stretcher.is_finished()
             && self.deck_a.stretcher.buffered_input_frames()
                 < self.deck_a.stretcher.recommended_input_frames()
@@ -1450,24 +1533,22 @@ impl TransitionProcessor {
             self.deck_b.set_ratio(ff_b * corr_b);
         }
 
+        // Keep pre-stretcher EOF loopers supplied before rendering stretched output.
+        let u_now = self.clock.progress();
+        self.deck_a.pump_eof_looper(u_now);
+        self.deck_b.pump_eof_looper(u_now);
+
         self.deck_a.fill_out_buf(chunk);
         self.deck_b.fill_out_buf(chunk);
 
         let avail_a = self.deck_a.out_frames();
         let avail_b = self.deck_b.out_frames();
-        let a_can_loop = self.deck_a.is_looping_active() && self.deck_a.stretcher.is_finished();
 
-        let n = match (
-            self.deck_a.is_drained(),
-            self.deck_b.is_drained(),
-            a_can_loop,
-        ) {
-            (false, false, false) => avail_a.min(avail_b).min(chunk),
-            (false, false, true) => avail_b.min(chunk),
-            (true, false, _) => avail_b.min(chunk),
-            (false, true, false) => avail_a.min(chunk),
-            (false, true, true) => chunk,
-            (true, true, _) => 0,
+        let n = match (self.deck_a.is_drained(), self.deck_b.is_drained()) {
+            (false, false) => avail_a.min(avail_b).min(chunk),
+            (true, false) => avail_b.min(chunk),
+            (false, true) => avail_a.min(chunk),
+            (true, true) => 0,
         };
         if n == 0 {
             if self.abort_fade_remaining.is_some()
@@ -1497,30 +1578,29 @@ impl TransitionProcessor {
             let frac = i as f64 / n as f64;
             let u = u_start + frac * (u_end - u_start);
 
-            let raw_a = if i < avail_a {
+            let mut a = if i < avail_a {
                 let f = self.deck_a.pop_frame();
                 self.deck_a_had_frame = true;
                 self.deck_a_last_raw = f;
                 self.deck_a_eof_declick_rem = 0;
-                Some(f)
-            } else if !a_can_loop && self.deck_a_had_frame {
+                f
+            } else if self.deck_a_had_frame {
                 self.deck_a_had_frame = false;
                 self.deck_a_eof_declick_rem = DECK_A_EOF_DECLICK_FRAMES;
                 let g = (self.deck_a_eof_declick_rem as f64 / DECK_A_EOF_DECLICK_FRAMES as f64
                     * FRAC_PI_2)
                     .sin();
                 self.deck_a_eof_declick_rem -= 1;
-                Some([self.deck_a_last_raw[0] * g, self.deck_a_last_raw[1] * g])
-            } else if !a_can_loop && self.deck_a_eof_declick_rem > 0 {
+                [self.deck_a_last_raw[0] * g, self.deck_a_last_raw[1] * g]
+            } else if self.deck_a_eof_declick_rem > 0 {
                 let g = (self.deck_a_eof_declick_rem as f64 / DECK_A_EOF_DECLICK_FRAMES as f64
                     * FRAC_PI_2)
                     .sin();
                 self.deck_a_eof_declick_rem -= 1;
-                Some([self.deck_a_last_raw[0] * g, self.deck_a_last_raw[1] * g])
+                [self.deck_a_last_raw[0] * g, self.deck_a_last_raw[1] * g]
             } else {
-                None
+                [0.0, 0.0]
             };
-            let mut a = self.deck_a.process_roll(raw_a, u);
 
             // Click-free blend from dry Deck A into stretched/filtered Deck A over the first ~20 ms.
             let mut wet_a = a;
@@ -1566,12 +1646,11 @@ impl TransitionProcessor {
                 a = self.deck_a.process_fx(a, u);
             }
 
-            let raw_b = if i < avail_b {
-                Some(self.deck_b.pop_frame())
+            let mut b = if i < avail_b {
+                self.deck_b.pop_frame()
             } else {
-                None
+                [0.0, 0.0]
             };
-            let mut b = self.deck_b.process_roll(raw_b, u);
             if self.stretch_mode != TimeStretchMode::Off {
                 if self.recent_stretched_b.len() >= EXIT_ALIGN_WINDOW_FRAMES {
                     self.recent_stretched_b.pop_front();
@@ -3006,6 +3085,201 @@ mod tests {
         assert!(
             tail_peak > 0.005,
             "terminal-step reverb tail must remain audible after u=1.0: peak={tail_peak}"
+        );
+    }
+
+    #[test]
+    fn beat_roll_and_echo_stay_phase_locked_across_tempo_ramp() {
+        let fs = f64::from(SAMPLE_RATE);
+        // Generate panned sharp 600 Hz percussive bursts on every beat (passes 150 Hz Echo HPF cleanly).
+        let make_pulses = |bpm: f64, beats: usize, pan_l: f64, pan_r: f64| -> Vec<f64> {
+            let period = 60.0 / bpm * fs;
+            let total = (beats as f64 * period).ceil() as usize + SAMPLE_RATE as usize * 6;
+            let mut pcm = vec![0.0_f64; total * CHANNELS];
+            let burst_len = (0.012 * fs) as usize;
+            for b in 0..beats {
+                let start = (b as f64 * period).round() as usize;
+                for k in 0..burst_len {
+                    let idx = start + k;
+                    if idx >= total {
+                        break;
+                    }
+                    let env = (PI * k as f64 / burst_len as f64).sin();
+                    let s = 0.7 * env * (2.0 * PI * 600.0 * k as f64 / fs).sin();
+                    pcm[idx * CHANNELS] += s * pan_l;
+                    pcm[idx * CHANNELS + 1] += s * pan_r;
+                }
+            }
+            pcm
+        };
+
+        // 120 BPM Deck A (Left) -> 132 BPM Deck B (Right), +10% 8-bar PitchPreserving ramp,
+        // with 4-beat pre-stretcher Beat Roll (wrapping 7 times!) and 1-beat Echo Out synced to 132 BPM.
+        let a = make_pulses(120.0, 40, 1.0, 0.0);
+        let b = make_pulses(132.0, 56, 0.0, 1.0);
+        let mut plan = TempoPlan::beatmatched(120.0, 132.0);
+        plan.max_bpm_ratio = 1.12;
+        plan.stretch_mode = TimeStretchMode::PitchPreserving;
+
+        let mut spec = TransitionSpec {
+            start_a_frame: 0,
+            start_b_frame: 0,
+            duration_frames: 0,
+            duration_beats: Some(32.0),
+            handoff_fraction: 0.5,
+            tempo: Some(plan),
+            out_curves: Default::default(),
+            in_curves: Default::default(),
+            eq_topology: Default::default(),
+        };
+        let full_vol = AutomationCurves {
+            curves: vec![AutomationCurve::linear(
+                vec![CurvePoint { x: 0.0, y: 1.0 }, CurvePoint { x: 1.0, y: 1.0 }],
+                0.0,
+                1.0,
+            )],
+            minimum: 0.0,
+            maximum: 1.0,
+        };
+        spec.out_curves.volume = Some(AutomationCurves {
+            curves: vec![
+                AutomationCurve::linear(
+                    vec![CurvePoint { x: 0.0, y: 1.0 }, CurvePoint { x: 1.0, y: 1.0 }],
+                    0.0,
+                    0.96,
+                ),
+                AutomationCurve::linear(
+                    vec![CurvePoint { x: 0.0, y: 1.0 }, CurvePoint { x: 1.0, y: 0.0 }],
+                    0.96,
+                    1.0,
+                ),
+            ],
+            minimum: 0.0,
+            maximum: 1.0,
+        });
+        spec.in_curves.volume = Some(full_vol);
+        // 4-beat native Track A roll (2000 ms @ 120 BPM)
+        spec.out_curves.roll_time_ms = Some(AutomationCurves {
+            curves: vec![AutomationCurve::linear(
+                vec![
+                    CurvePoint { x: 0.0, y: 2000.0 },
+                    CurvePoint { x: 1.0, y: 2000.0 },
+                ],
+                0.0,
+                1.0,
+            )],
+            minimum: 0.0,
+            maximum: 30_000.0,
+        });
+        // 1-beat Echo Out synced to Deck B's 132 BPM (454.545 ms)
+        spec.out_curves.echo = Some(super::super::spec::EchoCurves {
+            delay_time_ms: Some(AutomationCurves {
+                curves: vec![AutomationCurve::linear(
+                    vec![
+                        CurvePoint {
+                            x: 0.0,
+                            y: 60_000.0 / 132.0,
+                        },
+                        CurvePoint {
+                            x: 1.0,
+                            y: 60_000.0 / 132.0,
+                        },
+                    ],
+                    0.0,
+                    1.0,
+                )],
+                minimum: 10.0,
+                maximum: 2400.0,
+            }),
+            feedback: Some(AutomationCurves {
+                curves: vec![AutomationCurve::linear(
+                    vec![
+                        CurvePoint { x: 0.0, y: 0.67 },
+                        CurvePoint { x: 1.0, y: 0.67 },
+                    ],
+                    0.0,
+                    1.0,
+                )],
+                minimum: 0.0,
+                maximum: 1.0,
+            }),
+            send_level: Some(AutomationCurves {
+                curves: vec![AutomationCurve::linear(
+                    vec![CurvePoint { x: 0.0, y: 1.0 }, CurvePoint { x: 1.0, y: 1.0 }],
+                    0.0,
+                    1.0,
+                )],
+                minimum: 0.0,
+                maximum: 1.0,
+            }),
+            dry_wet: Some(AutomationCurves {
+                curves: vec![
+                    AutomationCurve::linear(
+                        vec![CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 1.0, y: 0.0 }],
+                        0.0,
+                        0.93,
+                    ),
+                    AutomationCurve::linear(
+                        vec![CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 1.0, y: 0.55 }],
+                        0.93,
+                        1.0,
+                    ),
+                ],
+                minimum: 0.0,
+                maximum: 1.0,
+            }),
+        });
+
+        let out = run_offline(spec, &a, &b);
+        let frames = out.len() / CHANNELS;
+        // Detect burst peak centers on Left (Deck A rolled + echoed) and Right (Deck B).
+        let find_peaks = |ch: usize, min_amp: f64| -> Vec<usize> {
+            let mut peaks = Vec::new();
+            let refractory = (0.25 * fs) as usize;
+            let mut i = 0;
+            while i < frames {
+                if out[i * CHANNELS + ch].abs() > min_amp {
+                    let win_end = (i + (0.025 * fs) as usize).min(frames);
+                    let mut best_idx = i;
+                    let mut best_val = 0.0_f64;
+                    for j in i..win_end {
+                        let v = out[j * CHANNELS + ch].abs();
+                        if v > best_val {
+                            best_val = v;
+                            best_idx = j;
+                        }
+                    }
+                    peaks.push(best_idx);
+                    i = best_idx + refractory;
+                } else {
+                    i += 1;
+                }
+            }
+            peaks
+        };
+
+        let peaks_a = find_peaks(0, 0.08);
+        let peaks_b = find_peaks(1, 0.15);
+        assert!(
+            peaks_a.len() >= 34 && peaks_b.len() >= 34,
+            "expected >=34 beats (32 overlap + echo repeats): a={}, b={}",
+            peaks_a.len(),
+            peaks_b.len()
+        );
+
+        // Compare every beat from beat 4 (first wrap) through beat 34 (3 post-overlap Echo repeats!)
+        let mut max_offset_ms = 0.0_f64;
+        for &pa in &peaks_a[4..34] {
+            let nearest_b = peaks_b
+                .iter()
+                .map(|&pb| (pa as f64 - pb as f64).abs())
+                .fold(f64::INFINITY, f64::min);
+            let offset_ms = nearest_b * 1000.0 / fs;
+            max_offset_ms = max_offset_ms.max(offset_ms);
+        }
+        assert!(
+            max_offset_ms <= 10.0,
+            "Beat Roll / Echo Out drifted off Deck B during 120->132 BPM ramp: max_offset={max_offset_ms:.2} ms"
         );
     }
 }

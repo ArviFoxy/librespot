@@ -206,16 +206,18 @@ pub fn curves_from_proto_preset_with_bars(
     is_beatmatched: bool,
     duration_bars: Option<u32>,
 ) -> (DeckCurves, DeckCurves, f64) {
-    curves_from_proto_preset_with_context(preset, is_beatmatched, duration_bars, None)
+    curves_from_proto_preset_with_context(preset, is_beatmatched, duration_bars, None, None)
 }
 
-/// Full recipe preset expansion including `duration_bars` ramp scaling and effective `bpm_a`
-/// for beat-synced Echo (`fx_style = 7, 11`) and Loop/Roll (`looping_style = 2, 4`) timing.
+/// Full recipe preset expansion including `duration_bars` ramp scaling, native `bpm_a` for
+/// pre-stretcher Beat Roll (`looping_style = 2, 4`), and target `echo_bpm` (typically
+/// `bpm_b_effective`) for post-overlap beat-synced Echo Out (`fx_style = 7, 11`).
 pub fn curves_from_proto_preset_with_context(
     preset: &Preset,
     is_beatmatched: bool,
     duration_bars: Option<u32>,
     bpm_a: Option<f64>,
+    echo_bpm: Option<f64>,
 ) -> (DeckCurves, DeckCurves, f64) {
     let bars = effective_bars(duration_bars);
     let (base_vol, base_eq, base_flt) = preset_default_styles(preset.id).unwrap_or_else(|| {
@@ -261,12 +263,15 @@ pub fn curves_from_proto_preset_with_context(
     let eff_bpm_a = bpm_a
         .filter(|&b| b.is_finite() && (20.0..=300.0).contains(&b))
         .unwrap_or(DEFAULT_FX_BPM);
+    let eff_echo_bpm = echo_bpm
+        .filter(|&b| b.is_finite() && (20.0..=300.0).contains(&b))
+        .unwrap_or(eff_bpm_a);
 
     apply_fx_and_overrides(
         preset.fx_style_override.as_ref().map(|s| s.id),
         preset.fx_out_curve_overrides.as_ref(),
         preset.fx_in_curve_overrides.as_ref(),
-        eff_bpm_a,
+        eff_echo_bpm,
         &mut out,
         &mut inc,
     );
@@ -1736,7 +1741,7 @@ mod tests {
             ..Default::default()
         };
         let (out, inc, _) =
-            curves_from_proto_preset_with_context(&p_rev, true, Some(16), Some(125.0));
+            curves_from_proto_preset_with_context(&p_rev, true, Some(16), Some(125.0), Some(125.0));
         let rev = out.reverb.as_ref().expect("reverb curves expected");
         assert!(
             (eval_curves(rev.brightness.as_ref().unwrap(), 0.5).unwrap() - 0.6928).abs() < 1e-6
@@ -1767,8 +1772,13 @@ mod tests {
             }),
             ..Default::default()
         };
-        let (out7, _, _) =
-            curves_from_proto_preset_with_context(&p_echo7, true, Some(16), Some(130.0));
+        let (out7, _, _) = curves_from_proto_preset_with_context(
+            &p_echo7,
+            true,
+            Some(16),
+            Some(130.0),
+            Some(130.0),
+        );
         let e7 = out7.echo.as_ref().unwrap();
         assert!(
             (eval_curves(e7.delay_time_ms.as_ref().unwrap(), 0.5).unwrap()
@@ -1784,6 +1794,32 @@ mod tests {
                 < 1e-6
         );
 
+        // On a tempo ramp (120 -> 132 BPM), Beat Roll locks to native bpm_a (120) pre-stretcher
+        // while Echo Out locks to bpm_b_effective (132) so post-overlap repeats match Deck B!
+        let (out_ramp, _, _) = curves_from_proto_preset_with_context(
+            &p_echo7,
+            true,
+            Some(8),
+            Some(120.0),
+            Some(132.0),
+        );
+        assert!(
+            (eval_curves(out_ramp.roll_time_ms.as_ref().unwrap(), 0.5).unwrap()
+                - (4.0 * 60_000.0 / 120.0))
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (eval_curves(
+                out_ramp.echo.as_ref().unwrap().delay_time_ms.as_ref().unwrap(),
+                0.5
+            )
+            .unwrap()
+                - (0.75 * 60_000.0 / 132.0))
+                .abs()
+                < 1e-6
+        );
+
         let p_echo11 = Preset {
             id: 5,
             fx_style_override: MessageField::some(FxStyle {
@@ -1792,8 +1828,13 @@ mod tests {
             }),
             ..Default::default()
         };
-        let (out11, _, _) =
-            curves_from_proto_preset_with_context(&p_echo11, true, Some(16), Some(128.0));
+        let (out11, _, _) = curves_from_proto_preset_with_context(
+            &p_echo11,
+            true,
+            Some(16),
+            Some(128.0),
+            Some(128.0),
+        );
         let e11 = out11.echo.as_ref().unwrap();
         assert!(
             (eval_curves(e11.delay_time_ms.as_ref().unwrap(), 0.5).unwrap() - 468.75).abs() < 1e-6

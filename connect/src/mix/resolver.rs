@@ -402,6 +402,14 @@ pub fn transition_proto_to_spec(
         meta_b.bpm.map(NativeBpm)
     };
 
+    let echo_bpm = match (want_beatmatch, bpm_a, bpm_b) {
+        (true, Some(NativeBpm(ba)), Some(NativeBpm(bb))) => {
+            Some(librespot_playback::mix::beat_clock::fold_bpm_octave(ba, bb))
+        }
+        (_, Some(NativeBpm(ba)), _) => Some(ba),
+        _ => None,
+    };
+
     let (out_curves, in_curves, handoff_fraction) = proto
         .preset
         .as_ref()
@@ -411,6 +419,7 @@ pub fn transition_proto_to_spec(
                 want_beatmatch,
                 duration_bars,
                 bpm_a.map(|b| b.0),
+                echo_bpm,
             )
         })
         .unwrap_or_else(|| {
